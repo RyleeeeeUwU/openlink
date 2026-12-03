@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory4, IDXGIResource1};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcess, WaitForSingleObject, PROCESS_DUP_HANDLE,
 };
@@ -84,6 +84,13 @@ impl Bridge {
             )
             .map_err(err("D3D11CreateDevice"))?;
             let device: ID3D11Device = device.ok_or("D3D11CreateDevice returned no device")?;
+            // The copy each frame waits for runs on this device: like the Vulkan queues
+            // (`vk::Context`), ask for it to go ahead of a game's rendering. Windows may refuse a
+            // raised priority; the copy then waits its turn.
+            match device.cast::<IDXGIDevice>().and_then(|d| d.SetGPUThreadPriority(7)) {
+                Ok(()) => log::info!("video: D3D11 copies at raised GPU priority"),
+                Err(e) => log::info!("video: D3D11 copies at normal GPU priority ({e})"),
+            }
             let context: ID3D11DeviceContext4 = context
                 .ok_or("D3D11CreateDevice returned no context")?
                 .cast()

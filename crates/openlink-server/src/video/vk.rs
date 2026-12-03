@@ -51,8 +51,30 @@ pub struct Context {
 pub const VENDOR_AMD: u32 = 0x1002;
 pub const VENDOR_NVIDIA: u32 = 0x10de;
 
-/// Longest a single convert or encode may take before the GPU is presumed hung.
+/// How long one wait for a convert or encode lasts before it is logged and repeated.
 pub const GPU_TIMEOUT_NS: u64 = 1_000_000_000;
+/// Longest a convert or encode may take in all before the GPU is presumed hung. A wait that
+/// times out is not a hang: with a game loading the GPU fully (a Quest 3 at 144 Hz on a laptop
+/// RTX 4060), a convert of 2 ms of GPU work queued behind it for over a second, and calling
+/// that a lost device switched the stream off for good. A real hang ends sooner anyway:
+/// Windows resets a GPU stuck for 2 s, which Vulkan reports as `ERROR_DEVICE_LOST`.
+pub const GPU_STALL_LIMIT_NS: u64 = 5 * GPU_TIMEOUT_NS;
+
+/// Waits for `fences` up to [`GPU_STALL_LIMIT_NS`], logging each [`GPU_TIMEOUT_NS`] that
+/// passes. `Err` is `TIMEOUT` (presumed hung) or the wait's own error.
+pub fn wait_bounded(device: &ash::Device, fences: &[vk::Fence], what: &str) -> std::result::Result<(), vk::Result> {
+    let mut waited = 0;
+    loop {
+        // SAFETY: valid fences owned by the caller.
+        match unsafe { device.wait_for_fences(fences, true, GPU_TIMEOUT_NS) } {
+            Err(vk::Result::TIMEOUT) if waited + GPU_TIMEOUT_NS < GPU_STALL_LIMIT_NS => {
+                waited += GPU_TIMEOUT_NS;
+                log::warn!("video: {what} still waiting for the GPU after {} s (overloaded?)", waited / GPU_TIMEOUT_NS);
+            }
+            r => return r,
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 const DEVICE_EXTENSIONS: &[&CStr] = &[
@@ -177,11 +199,21 @@ impl Context {
                     // SAFETY: the extension is supported, so its feature struct may be chained.
                     unsafe { instance.get_physical_device_features2(pdev, &mut features) };
                 }
-                chosen = Some((pdev, name, props.vendor_id, qp_features.video_encode_quantization_map == vk::TRUE));
+                // Lets our queues ask to run ahead of a game's work (see `create_device`).
+                let global_priority = [ash::khr::global_priority::NAME, ash::ext::global_priority::NAME]
+                    .into_iter()
+                    .find(|n| has(n));
+                chosen = Some((
+                    pdev,
+                    name,
+                    props.vendor_id,
+                    qp_features.video_encode_quantization_map == vk::TRUE,
+                    global_priority,
+                ));
                 break;
             }
         }
-        let (pdev, name, vendor_id, quantization_map) = chosen.ok_or_else(|| {
+        let (pdev, name, vendor_id, quantization_map, global_priority) = chosen.ok_or_else(|| {
             if render_node == 0 {
                 format!("no Vulkan device has {DEVICE_EXTENSIONS:?}")
             } else {
@@ -214,34 +246,25 @@ impl Context {
             })
             .ok_or("no H.265 encode queue")? as u32;
 
-        let prio = [1.0];
-        let queues = [
-            vk::DeviceQueueCreateInfo::default().queue_family_index(compute_family).queue_priorities(&prio),
-            vk::DeviceQueueCreateInfo::default().queue_family_index(encode_family).queue_priorities(&prio),
-        ];
-        let mut ext_ptrs: Vec<_> = DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
-        let mut qp_features = super::qp_map::Features {
-            s_type: super::qp_map::ST_FEATURES,
-            p_next: std::ptr::null_mut(),
-            video_encode_quantization_map: vk::TRUE,
+        // High global priority where the driver grants it: the GPU then runs our convert and
+        // encode ahead of the game's rendering instead of after it, the way the compositor's
+        // own work is scheduled. Without it a game that keeps the GPU busy delays every frame
+        // (a 2 ms convert took 14 to 37 ms at 144 Hz). Drivers may refuse it to processes
+        // without the right privileges (`ERROR_NOT_PERMITTED`): then normal priority.
+        let device = match global_priority {
+            Some(ext) => match Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, Some(ext)) {
+                Ok(d) => {
+                    log::info!("video: GPU queues at high priority");
+                    Ok(d)
+                }
+                Err(e) => {
+                    log::info!("video: GPU queues at normal priority (high refused: {e:?})");
+                    Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, None)
+                }
+            },
+            None => Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, None),
         };
-        // Windows: the D3D11 copy's fence is imported as a timeline semaphore.
-        let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
-            .host_query_reset(true)
-            .timeline_semaphore(cfg!(windows));
-        let mut v13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
-        if quantization_map {
-            ext_ptrs.push(super::qp_map::NAME.as_ptr());
-            // Hand-written struct, so chained by hand: v13 -> qp_features.
-            v13.p_next = (&raw mut qp_features).cast();
-        }
-        let info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queues)
-            .enabled_extension_names(&ext_ptrs)
-            .push_next(&mut v12)
-            .push_next(&mut v13);
-        // SAFETY: valid create info; extensions checked above.
-        let device = check(unsafe { instance.create_device(pdev, &info, None) }, "vkCreateDevice")?;
+        let device = check(device, "vkCreateDevice")?;
         // SAFETY: families/indices requested above.
         let (compute_queue, encode_queue) =
             unsafe { (device.get_device_queue(compute_family, 0), device.get_device_queue(encode_family, 0)) };
@@ -369,11 +392,60 @@ impl Context {
         check(unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "vkCreateFence")
     }
 
-    /// Waits for `fence` (bounded), then resets it. A timeout or device loss marks the
-    /// context lost.
+    /// The device with a compute and an encode queue, at `global_priority`'s high priority if
+    /// that extension is given.
+    fn create_device(
+        instance: &ash::Instance,
+        pdev: vk::PhysicalDevice,
+        compute_family: u32,
+        encode_family: u32,
+        quantization_map: bool,
+        global_priority: Option<&CStr>,
+    ) -> std::result::Result<ash::Device, vk::Result> {
+        let prio = [1.0];
+        let mut high = [
+            vk::DeviceQueueGlobalPriorityCreateInfoKHR::default().global_priority(vk::QueueGlobalPriorityKHR::HIGH),
+            vk::DeviceQueueGlobalPriorityCreateInfoKHR::default().global_priority(vk::QueueGlobalPriorityKHR::HIGH),
+        ];
+        let [high_compute, high_encode] = &mut high;
+        let mut queues = [
+            vk::DeviceQueueCreateInfo::default().queue_family_index(compute_family).queue_priorities(&prio),
+            vk::DeviceQueueCreateInfo::default().queue_family_index(encode_family).queue_priorities(&prio),
+        ];
+        let mut ext_ptrs: Vec<_> = DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
+        if let Some(ext) = global_priority {
+            ext_ptrs.push(ext.as_ptr());
+            let [compute, encode] = queues;
+            queues = [compute.push_next(high_compute), encode.push_next(high_encode)];
+        }
+        let mut qp_features = super::qp_map::Features {
+            s_type: super::qp_map::ST_FEATURES,
+            p_next: std::ptr::null_mut(),
+            video_encode_quantization_map: vk::TRUE,
+        };
+        // Windows: the D3D11 copy's fence is imported as a timeline semaphore.
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .host_query_reset(true)
+            .timeline_semaphore(cfg!(windows));
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        if quantization_map {
+            ext_ptrs.push(super::qp_map::NAME.as_ptr());
+            // Hand-written struct, so chained by hand: v13 -> qp_features.
+            v13.p_next = (&raw mut qp_features).cast();
+        }
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_extension_names(&ext_ptrs)
+            .push_next(&mut v12)
+            .push_next(&mut v13);
+        // SAFETY: valid create info; extensions checked by the caller.
+        unsafe { instance.create_device(pdev, &info, None) }
+    }
+
+    /// Waits for `fence` (up to [`GPU_STALL_LIMIT_NS`]), then resets it. Running out of time,
+    /// or device loss, marks the context lost.
     pub fn wait_fence(&self, fence: vk::Fence, what: &str) -> Result<()> {
-        // SAFETY: valid fence owned by the caller.
-        match unsafe { self.device.wait_for_fences(&[fence], true, GPU_TIMEOUT_NS) } {
+        match wait_bounded(&self.device, &[fence], what) {
             Ok(()) => check(unsafe { self.device.reset_fences(&[fence]) }, "vkResetFences"),
             Err(e) => {
                 if matches!(e, vk::Result::TIMEOUT | vk::Result::ERROR_DEVICE_LOST) {

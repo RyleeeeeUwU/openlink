@@ -159,6 +159,17 @@ semaphore. Windows has no `SOCK_SEQPACKET`, so the link is loopback TCP with len
 messages and a writer thread whose bounded queue gives `try_send` the same never-block
 behaviour.
 
+**A busy GPU is not a hung one.** The convert and encode share the GPU with the game, and
+behind a game that loads it fully they wait their turn: a Quest 3 at 144 Hz on a laptop RTX
+4060 took the 2 ms convert to 14 and then 37 ms, and one frame waited over a second. That used
+to count as a lost device and switched video off until SteamVR restarted. Waits now log each
+second and give up only after 5 s (`vk::GPU_STALL_LIMIT_NS`); a real hang ends sooner, as
+Windows resets a GPU stuck for 2 s and Vulkan reports `ERROR_DEVICE_LOST`. Frames that arrive
+meanwhile are skipped, not queued. To wait less, the server asks for high global priority on
+its Vulkan queues (NVIDIA refuses it to a process that is not elevated:
+`ERROR_NOT_PERMITTED`, and the queues stay at normal priority) and raises its D3D11 device's GPU
+thread priority, which the copy runs on.
+
 **AMD's Windows Vulkan Video driver** (RX 6800, driver 32.0.21045) differs from RADV in ways
 the encoder works around, all gated on AMD under Windows (`encode::Quirks`):
 

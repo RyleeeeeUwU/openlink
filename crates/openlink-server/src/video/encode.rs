@@ -119,7 +119,7 @@ impl Pending {
         let fail = |message: String, lost: bool| FinishError { message, lost };
         // SAFETY: our fence, query pool and mapped bitstream (see `Send` above).
         unsafe {
-            match d.wait_for_fences(&[self.fence], true, super::vk::GPU_TIMEOUT_NS) {
+            match super::vk::wait_bounded(d, &[self.fence], "encode") {
                 Ok(()) => d.reset_fences(&[self.fence]).map_err(|e| fail(format!("vkResetFences: {e:?}"), false))?,
                 Err(e) => {
                     let lost = matches!(e, vk::Result::TIMEOUT | vk::Result::ERROR_DEVICE_LOST);
