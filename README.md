@@ -1,6 +1,6 @@
 # OpenLink
 
-PC VR streaming for standalone headsets that behaves like a native SteamVR headset.
+PC VR streaming for Meta Quest headsets that behaves like a native SteamVR headset.
 
 ## Why
 
@@ -20,17 +20,9 @@ OpenLink aims for:
 - **Super high performance zero-copy hardware encoding** on every GPU vendor.
 - **Open source** (GPL-3.0): a new codebase, not derived from ALVR.
 
-## Status
-
-Early but playable: games run well on a Linux PC with a Quest 3 over Wi-Fi, and the Windows
-version runs the same pipeline (tested with a Quest 3 on an AMD GPU). SteamVR renders into
-the driver's textures, the server encodes them with Vulkan Video (H.265) and streams them over UDP,
-and the Quest app decodes them in hardware and shows them through OpenXR, reprojected to the
-current head pose. Head and controller tracking, buttons and haptics flow back. Game audio plays
-in the headset and its microphone appears on the PC.
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
 ## Current status: 🟡 Functional, with caveats
+**Playable:** PCVR games run well on a VR Ready PC with a Quest 3 over Wi-Fi and USB
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Road to 1.0.0
 
@@ -46,7 +38,7 @@ headset-side rows only differ where the PC side does.
 | Wired streaming (USB) | ✅ USB network link tested with a Quest 3 (no developer mode needed, 0 lost frames); ADB path tested with the mock headset | ❔ Untested (same code) |
 | SteamVR dashboard | ✅ Works correctly | 🟡 Functional, but jitters and glitches a lot |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
-| High performance | ✅ Full-resolution 90 fps on an RX 6800; error correction and adaptive bitrate | ✅ Full-resolution 90 fps on RX 6000+; error correction and adaptive bitrate (tested with the mock headset's simulated loss) |
+| High performance | ✅ High encoding performance + Error correction | ✅ Unbelievable encoding performance + Error correction (AMD ONLY) |
 | Guided GUI setup | 📋 Planned | 📋 Planned |
 | Better GUI | 🟡 Compact status, settings and a statistics window; settings layout still needs work | 🟡 Compact status, settings and a statistics window; settings layout still needs work |
 | Quest GUI | 📋 Planned | 📋 Planned |
@@ -55,7 +47,7 @@ headset-side rows only differ where the PC side does.
 | Battery status in SteamVR | ✅ Done | ✅ Done |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
 | Refresh rate picked live in SteamVR or the desktop app | ✅ Done | ✅ Done |
-| Statistics screen | ✅ Done (tested with a Quest 3 over the USB network link) | ✅ Done (not yet run on Linux) |
+| Statistics screen | ✅ Done | ✅ Done (not yet run on Linux) |
 
 What the rows mean:
 
