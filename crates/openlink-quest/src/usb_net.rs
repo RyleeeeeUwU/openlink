@@ -46,20 +46,31 @@ pub struct UsbNetwork {
     app: AndroidApp,
     callback: Option<Global<JObject<'static>>>,
     requested: Option<Instant>,
+    /// The last reason the link could not be used, logged once rather than every poll.
+    last_problem: Option<String>,
 }
 
 impl UsbNetwork {
     pub fn new(app: AndroidApp) -> Self {
-        Self { app, callback: None, requested: None }
+        Self { app, callback: None, requested: None, last_problem: None }
     }
 
     /// The link, once approved and up. Requests it (again) when needed, which shows the consent
     /// dialog the first time a PC is plugged in.
     pub fn poll(&mut self) -> Option<Link> {
-        match find(&self.app) {
-            Ok(Some(link)) => return Some(link),
-            Ok(None) => {}
-            Err(e) => log::debug!("USB network: cannot list networks: {e}"),
+        let problem = match find(&self.app) {
+            Ok(Ok(link)) => {
+                self.last_problem = None;
+                return Some(link);
+            }
+            Ok(Err(skipped)) => skipped,
+            Err(e) => Some(format!("cannot list networks: {e}")),
+        };
+        if problem != self.last_problem {
+            if let Some(p) = &problem {
+                log::warn!("USB network: {p}");
+            }
+            self.last_problem = problem;
         }
         if self.requested.is_none_or(|t| t.elapsed() >= RENEW) {
             self.requested = Some(Instant::now());
@@ -98,18 +109,6 @@ fn request(app: &AndroidApp, previous: Option<Global<JObject<'static>>>) -> jni:
     crate::audio::with_activity(app, |env, activity| {
         env.with_local_frame(16, |env| {
             let cm = connectivity_manager(env, activity)?;
-            if let Some(prev) = previous {
-                // Already unregistered if the system dropped it (IllegalArgumentException).
-                let r = env.call_method(
-                    &cm,
-                    jni_str!("unregisterNetworkCallback"),
-                    jni_sig!("(Landroid/net/ConnectivityManager$NetworkCallback;)V"),
-                    &[JValue::Object(prev.as_ref())],
-                );
-                if r.is_err() {
-                    clear_exception(env);
-                }
-            }
             let builder = env.new_object(jni_str!("android/net/NetworkRequest$Builder"), jni_sig!("()V"), &[])?;
             let b = env
                 .call_method(
@@ -139,18 +138,35 @@ fn request(app: &AndroidApp, previous: Option<Global<JObject<'static>>>) -> jni:
                 clear_exception(env);
                 return Err(e);
             }
+            // Only now drop the previous request: for a moment without any, the system tears
+            // the link down and Horizon OS switches the USB port's functions back, which also
+            // drops ADB; renewing every 35 s that way kept the link from ever settling.
+            if let Some(prev) = previous {
+                // Already unregistered if the system dropped it (IllegalArgumentException).
+                let r = env.call_method(
+                    &cm,
+                    jni_str!("unregisterNetworkCallback"),
+                    jni_sig!("(Landroid/net/ConnectivityManager$NetworkCallback;)V"),
+                    &[JValue::Object(prev.as_ref())],
+                );
+                if r.is_err() {
+                    clear_exception(env);
+                }
+            }
             env.new_global_ref(&cb)
         })
     })
 }
 
-/// The USB network, if the system has one up for us.
-fn find(app: &AndroidApp) -> jni::errors::Result<Option<Link>> {
+/// The USB network, if the system has one up for us; else why a USB network it has cannot be
+/// used (`None`: there is none).
+fn find(app: &AndroidApp) -> jni::errors::Result<Result<Link, Option<String>>> {
     crate::audio::with_activity(app, |env, activity| {
         env.with_local_frame(32, |env| {
             let cm = connectivity_manager(env, activity)?;
             let all = env.call_method(&cm, jni_str!("getAllNetworks"), jni_sig!("()[Landroid/net/Network;"), &[])?.l()?;
             let all = env.cast_local::<JObjectArray<JObject>>(all)?;
+            let mut skipped = None;
             for i in 0..all.len(env)? {
                 let network = all.get_element(env, i)?;
                 let caps = env
@@ -180,10 +196,12 @@ fn find(app: &AndroidApp) -> jni::errors::Result<Option<Link>> {
                     )?
                     .l()?;
                 if props.is_null() {
+                    skipped = Some("a USB network is up, but it has no link properties".to_string());
                     continue;
                 }
                 let name = env.call_method(&props, jni_str!("getInterfaceName"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
                 if name.is_null() {
+                    skipped = Some("a USB network is up, but it has no interface".to_string());
                     continue;
                 }
                 let name = env.cast_local::<JString>(name)?;
@@ -192,11 +210,13 @@ fn find(app: &AndroidApp) -> jni::errors::Result<Option<Link>> {
                 // SAFETY: a valid C string.
                 let scope_id = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
                 if scope_id == 0 {
-                    continue; // the interface is going away
+                    // The interface is going away, or this process cannot see it.
+                    skipped = Some(format!("USB network interface {interface} has no index here"));
+                    continue;
                 }
-                return Ok(Some(Link { handle, interface, scope_id }));
+                return Ok(Ok(Link { handle, interface, scope_id }));
             }
-            Ok(None)
+            Ok(Err(skipped))
         })
     })
 }
