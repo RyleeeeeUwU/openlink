@@ -135,6 +135,19 @@ unsafe extern "C" fn hmd_activate(_this: *mut c_void, id: u32) -> EVRInitError {
             Some(luid) => h.set_u64(c, prop::GraphicsAdapterLuid_Uint64, luid),
             None => log::error!("no D3D11 adapter; SteamVR picks its own and frames cannot be streamed"),
         }
+        // Windows: Steam's virtual speakers and microphone, which the server streams, are this
+        // headset's audio devices; SteamVR makes them the defaults while it runs.
+        #[cfg(windows)]
+        {
+            let (playback, recording) = crate::audio::headset_endpoints();
+            if let Some(id) = &playback {
+                h.set_string(c, prop::Audio_DefaultPlaybackDeviceId_String, id);
+            }
+            if let Some(id) = &recording {
+                h.set_string(c, prop::Audio_DefaultRecordingDeviceId_String, id);
+            }
+            log::info!("headset audio devices: playback {playback:?}, recording {recording:?}");
+        }
         h.pose_updated(id, &DriverPose_t::disconnected());
         #[cfg(any(target_os = "linux", windows))]
         if use_direct_mode() {

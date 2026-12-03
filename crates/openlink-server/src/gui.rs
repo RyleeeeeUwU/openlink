@@ -25,6 +25,8 @@ pub fn run(status: Arc<Mutex<Status>>, settings: Arc<Mutex<Settings>>) -> eframe
                 draft,
                 save_error: None,
                 meters: Meters::default(),
+                #[cfg(windows)]
+                devices: AudioDevices::start(),
             }))
         }),
     )
@@ -37,6 +39,126 @@ struct App {
     draft: Settings,
     save_error: Option<String>,
     meters: Meters,
+    #[cfg(windows)]
+    devices: AudioDevices,
+}
+
+/// Windows: whether Steam's virtual audio devices are installed (`audio::install`), checked in
+/// the background now and then, and installing them on request.
+#[cfg(windows)]
+#[derive(Clone)]
+struct AudioDevices(Arc<Mutex<DeviceState>>);
+
+#[cfg(windows)]
+#[derive(Default)]
+struct DeviceState {
+    /// Missing devices by name, once checked.
+    missing: Option<Result<Vec<&'static str>, String>>,
+    checked: Option<std::time::Instant>,
+    checking: bool,
+    installing: bool,
+    /// What the last installation reported.
+    outcome: Option<Result<String, String>>,
+}
+
+#[cfg(windows)]
+impl AudioDevices {
+    /// Devices can be added or removed behind our back (Device Manager, Steam): look again
+    /// this often.
+    const RECHECK: Duration = Duration::from_secs(5);
+
+    fn start() -> Self {
+        let d = Self(Arc::new(Mutex::new(DeviceState::default())));
+        d.check();
+        d
+    }
+
+    fn check(&self) {
+        {
+            let mut st = self.0.lock().unwrap();
+            if st.checking || st.installing {
+                return;
+            }
+            st.checking = true;
+        }
+        let state = self.0.clone();
+        std::thread::spawn(move || {
+            let missing = crate::audio::missing_devices();
+            let mut st = state.lock().unwrap();
+            st.missing = Some(missing);
+            st.checked = Some(std::time::Instant::now());
+            st.checking = false;
+        });
+    }
+
+    fn install(&self) {
+        {
+            let mut st = self.0.lock().unwrap();
+            if st.installing {
+                return;
+            }
+            st.installing = true;
+            st.outcome = None;
+        }
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let outcome = crate::audio::install::install_elevated();
+            {
+                let mut st = this.0.lock().unwrap();
+                st.outcome = Some(outcome);
+                st.installing = false;
+            }
+            this.check();
+        });
+    }
+
+    fn ui(&self, ui: &mut egui::Ui) {
+        let (missing, installing, outcome, due) = {
+            let st = self.0.lock().unwrap();
+            let due = st.checked.is_some_and(|t| t.elapsed() > Self::RECHECK);
+            (st.missing.clone(), st.installing, st.outcome.clone(), due)
+        };
+        if due {
+            self.check();
+        }
+        ui.label("Audio devices").on_hover_text(
+            "Windows cannot add audio devices without a signed driver, so OpenLink uses the virtual \
+             speakers and microphone that come with Steam (as Steam Remote Play does). Installing \
+             them needs administrator rights once.",
+        );
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                match &missing {
+                    None => {
+                        ui.weak("checking…");
+                    }
+                    Some(Ok(m)) if m.is_empty() => dot(ui, true, "Steam Streaming Speakers and Microphone installed"),
+                    Some(Ok(m)) => dot(ui, false, &format!("missing: {}", m.join(", "))),
+                    Some(Err(e)) => dot(ui, false, e),
+                }
+                let needed = matches!(&missing, Some(Ok(m)) if !m.is_empty());
+                if needed || installing {
+                    let button = egui::Button::new(if installing { "Installing…" } else { "Install" });
+                    if ui
+                        .add_enabled(!installing, button)
+                        .on_hover_text("Adds the headset's speakers and microphone to Windows (asks for administrator rights)")
+                        .clicked()
+                    {
+                        self.install();
+                    }
+                }
+            });
+            match &outcome {
+                Some(Ok(t)) if !t.is_empty() => {
+                    ui.weak(t);
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                _ => {}
+            }
+        });
+    }
 }
 
 /// What the audio meters show: peaks that fall back slowly, like a hardware meter, so a short
@@ -324,12 +446,19 @@ impl App {
                 meter(ui, self.meters.microphone, audio.microphone)
                     .on_hover_text("Sound arriving from the headset's microphone");
                 ui.end_row();
-                if cfg!(windows) {
+                #[cfg(windows)]
+                {
+                    self.devices.ui(ui);
+                    ui.end_row();
                     ui.label("Microphone plays into").on_hover_text(
-                        "An output device, by (part of) its name: a virtual audio cable such as \
-                         VB-CABLE's \"CABLE Input\". Choose its other end as the microphone in games.",
+                        "Leave empty for Steam Streaming Microphone. Otherwise an output device, by \
+                         (part of) its name, such as a virtual audio cable's (VB-CABLE's \"CABLE \
+                         Input\"); applications then record from the cable's other end. A name that \
+                         matches no device falls back to Steam Streaming Microphone.",
                     );
-                    ui.text_edit_singleline(&mut d.microphone_device);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.microphone_device).hint_text("Steam Streaming Microphone"),
+                    );
                     ui.end_row();
                 }
             });

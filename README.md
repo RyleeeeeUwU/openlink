@@ -39,7 +39,7 @@ headset-side rows only differ where the PC side does.
 
 | Feature | Windows | Linux |
 |---|---|---|
-| Audio and video streaming | 🟡 Video works; audio needs a virtual cable for the mic and mirrors the default output | ✅ Done |
+| Audio and video streaming | ✅ Done (audio through Steam's virtual speakers and microphone, installed from the app) | ✅ Done |
 | Wi-Fi streaming | ✅ Done | ✅ Done |
 | Wired streaming (USB) | ✅ USB network link tested with a Quest 3 (no developer mode needed, 0 lost frames); ADB path tested with the mock headset | ❔ Untested (same code) |
 | SteamVR dashboard | ✅ Works correctly | 🟡 Functional, but jitters and glitches a lot |
@@ -61,9 +61,9 @@ What the rows mean:
   pacing locked to the headset's display; SteamVR's laser and overlays are drawn over games.
   Audio is uncompressed 48 kHz PCM with an adaptive jitter buffer and echo cancellation on the
   headset mic. Linux gets "OpenLink" PipeWire output and microphone devices while a headset is
-  connected. Windows cannot create audio devices without a kernel driver, so it streams whatever
-  plays on the default output and plays the headset's microphone into a virtual audio cable
-  (see [Windows](#windows)).
+  connected. Windows cannot create audio devices without a kernel driver, so there the desktop
+  app installs the virtual speakers and microphone that come with Steam, and SteamVR switches
+  to them while it runs (see [Windows](#windows)).
 - **Wired streaming:** the desktop app's "USB cable" setting streams over the headset's USB
   cable, and only over it: as a USB network link (Horizon OS's USB networking, no developer
   mode), or through `adb` on headsets in developer mode. See
@@ -252,11 +252,15 @@ It looks for the SDK in `ANDROID_HOME` or `%LOCALAPPDATA%\Android\Sdk`. An app b
 machine is signed with that machine's debug key and must be uninstalled first
 (`adb uninstall org.openlink.quest`), unless both use the same `~/.android/debug.keystore`.
 
-Audio differs from Linux because Windows cannot create audio devices without a kernel driver:
-game audio is whatever plays on the **default output device** (it keeps playing on the PC too),
-and the headset's microphone plays into a **virtual audio cable** such as
-[VB-CABLE](https://vb-audio.com/Cable/): install it, then pick "CABLE Output" as the microphone in
-games. The desktop app's "Microphone plays into" setting names a different cable if you use one.
+Audio differs from Linux because Windows cannot create audio devices without a signed kernel
+driver. OpenLink uses the two virtual devices Steam ships for Remote Play instead: if the
+desktop app's Audio section says they are missing, press **Install** (Windows asks for
+administrator rights once). While SteamVR runs it makes **Steam Streaming Speakers** the default
+output, which the app streams to the headset, and **Microphone (Steam Streaming Microphone)** the
+default microphone, which carries the headset's; SteamVR's Audio settings can change either, and
+Windows' own defaults come back when SteamVR exits. Restart SteamVR after installing them. The
+"Microphone plays into" setting can name another output device instead, such as a virtual audio
+cable's ("CABLE Input" for [VB-CABLE](https://vb-audio.com/Cable/)).
 
 ## License
 

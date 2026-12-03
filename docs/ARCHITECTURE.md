@@ -260,7 +260,7 @@ burst, or a reader that paused) is dropped in one go.
 
 | Side | Linux | Windows | Quest |
 |---|---|---|---|
-| Devices | PipeWire streams with `media.class` `Audio/Sink` and `Audio/Source` ("OpenLink"), created while a headset is connected | User mode cannot create endpoints: WASAPI loopback capture of the default output device (followed when it changes), and the microphone rendered into a virtual audio cable found by name ("CABLE Input" by default). A bundled virtual audio driver is the plan | n/a |
+| Devices | PipeWire streams with `media.class` `Audio/Sink` and `Audio/Source` ("OpenLink"), created while a headset is connected | User mode cannot create endpoints, so Steam's signed virtual drivers are used: the GUI creates their root devices from the driver store (`audio/install.rs`, elevated). WASAPI loopback-captures the default output device (followed when it changes), and the microphone is rendered into "Steam Streaming Microphone" (or a device named in the settings). The SteamVR driver names "Steam Streaming Speakers" and Steam Streaming Microphone's input as the HMD's audio devices (`Prop_Audio_Default*DeviceId_String`), so SteamVR makes them the defaults while it runs. Steam Streaming Microphone's input defaults to +30 dB, which hard-clipped the headset's voice; the server holds it at 0 dB or below | n/a |
 | I/O | process callbacks feed `audio::Bridge` | a 2 ms polling loop (with `timeBeginPeriod(1)` while streaming) feeds the same `Bridge`; WASAPI converts to 48 kHz s16 | AAudio low-latency streams; mic with the voice-communication preset (echo cancellation) |
 
 The devices follow the headset: they appear when it connects and the server's settings enable
@@ -395,7 +395,6 @@ link-local address (multicast loops back), and `mock-headset --usb` for the ADB 
 3. **Video on Linux (done).** Direct mode capture as dmabufs, Vulkan Video H.265, UDP video
    transport, decode and reprojection on the headset.
 4. **Windows (done, Vulkan Video).** The same pipeline over D3D11 shared textures, WASAPI
-   audio. Next: testing on a real Quest and on NVIDIA/Intel, NVENC/AMF as alternatives, a
-   virtual audio driver.
+   audio. Next: testing on a real Quest and on NVIDIA/Intel, NVENC/AMF as alternatives.
 5. **Quality.** FEC and adaptive bitrate, foveated encoding (done), USB as a network link or through adb (done),
    Quest Pro face/eye tracking, hand tracking with skeletal input.

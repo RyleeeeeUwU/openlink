@@ -13,14 +13,19 @@
 //! backend: PipeWire on Linux, WASAPI on Windows. Everything else (packetizing, the
 //! microphone's jitter buffer) is shared in [`Bridge`].
 //!
-//! Windows cannot create devices from user mode, so there the speakers are the default output
-//! device (captured in loopback) and the microphone plays into a virtual audio cable; see
-//! [`windows`].
+//! Windows cannot create devices from user mode, so there the devices are Steam's virtual
+//! "Steam Streaming Speakers" and "Steam Streaming Microphone", which the GUI installs
+//! ([`install`]); see [`windows`].
 
+#[cfg(windows)]
+pub mod install;
 #[cfg(target_os = "linux")]
 mod pipewire;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(windows)]
+pub use windows::missing_devices;
 
 use crate::config::Settings;
 use crate::session::HeadsetLink;
@@ -35,14 +40,15 @@ pub const DEVICE_DESCRIPTION: &str = "OpenLink";
 
 /// What the speakers setting does, for the GUI.
 pub const SPEAKERS_HINT: &str = if cfg!(windows) {
-    "What plays on the default output device is also heard in the headset"
+    "What plays on the default output device is heard in the headset. While SteamVR runs, it \
+     makes \"Steam Streaming Speakers\" the default output, so sound plays in the headset only"
 } else {
     "Adds an \"OpenLink\" output device; what plays on it is heard in the headset"
 };
 /// What the microphone setting does, for the GUI.
 pub const MICROPHONE_HINT: &str = if cfg!(windows) {
-    "Plays the headset's microphone into a virtual audio cable (the device below); applications \
-     record from the cable's other end"
+    "The headset's microphone becomes \"Microphone (Steam Streaming Microphone)\", which SteamVR \
+     makes the default microphone while it runs"
 } else {
     "Adds an \"OpenLink\" input device carrying the headset's microphone"
 };
@@ -64,7 +70,8 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    /// Windows: the output device (a virtual cable) the headset's microphone plays into.
+    /// Windows: the output device the headset's microphone plays into, if not Steam Streaming
+    /// Microphone's.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn microphone_device(&self) -> String {
         self.settings.lock().unwrap().microphone_device.clone()
@@ -98,6 +105,13 @@ impl Bridge {
     /// there is none.
     pub fn record(&self, out: &mut [i16]) {
         self.link.mic().lock().unwrap().pop(out);
+    }
+
+    /// The microphone buffer's counters and how much it holds (ms), for the log.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn mic_stats(&self) -> (audio::JitterStats, f32) {
+        let jb = self.link.mic().lock().unwrap();
+        (jb.stats, jb.level() as f32 * 1e3 / audio::SAMPLE_RATE as f32)
     }
 
     /// Recording (re)started: drop whatever piled up while nobody listened.

@@ -109,8 +109,11 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   (`protocol/src/audio.rs`) on each receiver. Linux server creates PipeWire `Audio/Sink` and
   `Audio/Source` streams named "OpenLink" only while a headset is connected
   (`server/src/audio/pipewire.rs`); platform-neutral logic is in `audio::Bridge`. Windows
-  (`audio/windows.rs`, WASAPI) cannot create devices: it loopback-captures the default output
-  and plays the mic into a virtual cable (`Settings::microphone_device`).
+  (`audio/windows.rs`, WASAPI) cannot create devices: the GUI's Install button creates Steam's
+  signed "Steam Streaming Speakers/Microphone" devices from the driver store (`audio/install.rs`,
+  `openlink --install-audio-devices` run elevated); the server loopback-captures the default
+  output and plays the mic into Steam Streaming Microphone, and the driver (`driver/src/audio.rs`)
+  names both as the HMD's audio devices so SteamVR switches Windows to them.
 - UDP sockets are bound with `protocol::net::bind_udp`: on Windows it disables
   `SIO_UDP_CONNRESET`, without which a send to a not-yet-running peer fails the next receive.
   Quest uses AAudio (`quest/src/audio.rs`) and requests `RECORD_AUDIO` via JNI.

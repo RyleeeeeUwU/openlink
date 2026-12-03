@@ -22,6 +22,12 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args: Vec<String> = std::env::args().collect();
+    // The GUI's "Install audio devices", run elevated: installs and exits.
+    #[cfg(windows)]
+    if let Some(i) = args.iter().position(|a| a == audio::install::INSTALL_FLAG) {
+        let report = args.get(i + 1).map(std::path::Path::new);
+        std::process::exit(audio::install::install_main(report));
+    }
     let headless = args.iter().any(|a| a == "--headless");
     #[cfg(any(target_os = "linux", windows))]
     if let Some(i) = args.iter().position(|a| a == "--encode-selftest") {

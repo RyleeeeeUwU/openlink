@@ -82,6 +82,8 @@ pub mod prop {
     pub const DisplayAvailableFrameRates_Float_Array: i32 = 2080;
     pub const DisplaySupportsMultipleFramerates_Bool: i32 = 2081;
     pub const DisplaySupportsRuntimeFramerateChange_Bool: i32 = 2084;
+    pub const Audio_DefaultPlaybackDeviceId_String: i32 = 2300;
+    pub const Audio_DefaultRecordingDeviceId_String: i32 = 2301;
     pub const ControllerRoleHint_Int32: i32 = 3007;
     pub const ControllerType_String: i32 = 7000;
     pub const NamedIconPathDeviceOff_String: i32 = 5001;

@@ -1,22 +1,21 @@
 //! Windows backend: WASAPI.
 //!
 //! Windows cannot create audio devices from user mode, unlike PipeWire: a new output or input
-//! device in the Sound settings needs a signed kernel audio driver. So the devices are existing
-//! ones, used the way other streaming software does:
+//! device in the Sound settings needs a signed kernel audio driver. So the devices are Steam's
+//! own virtual ones, which the GUI installs ([`super::install`]):
 //!
 //! * **Speakers**: loopback capture of the *default output device*. Whatever plays there is
-//!   also streamed to the headset, and the capture follows the default when it changes (as
-//!   choosing "OpenLink" in the Sound settings does on Linux).
-//! * **Microphone**: the headset's microphone is *played into a virtual audio cable*
-//!   (VB-CABLE's "CABLE Input" by default, [`crate::config::Settings::microphone_device`]);
-//!   applications record from the cable's other end ("CABLE Output") as their microphone.
+//!   also streamed to the headset, and the capture follows the default when it changes. While
+//!   SteamVR runs it makes "Steam Streaming Speakers" the default (the SteamVR driver names it
+//!   as the headset's playback device), so sound goes to the headset only, as with a native
+//!   headset; without it the PC's own speakers are streamed too.
+//! * **Microphone**: the headset's microphone is *played into* the output side of "Steam
+//!   Streaming Microphone"; applications record from its input side, which SteamVR makes the
+//!   default microphone. [`crate::config::Settings::microphone_device`] can name another output
+//!   device instead, such as a virtual audio cable's ("CABLE Input" for VB-CABLE).
 //!
 //! WASAPI converts formats and rates (`AUTOCONVERTPCM`); we always see 48 kHz s16, as with
 //! PipeWire, and the rest is [`super::Bridge`].
-//!
-//! A bundled virtual audio driver exposing real "OpenLink" endpoints would remove both
-//! compromises; the driver could then also set `Prop_Audio_DefaultPlaybackDeviceId_String` so
-//! SteamVR switches Windows to the headset's audio while it runs.
 
 use super::{Bridge, Wanted};
 use openlink_protocol::audio::{MIC_CHANNELS, SAMPLE_RATE, SPEAKER_CHANNELS};
@@ -25,8 +24,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use super::install;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+    eCapture, eConsole, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
     MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
     WAVE_FORMAT_PCM,
@@ -43,6 +44,11 @@ const BUFFER_HNS: i64 = 50 * 10_000;
 /// Microphone audio queued in the cable: enough to ride out a late tick, little enough to add
 /// no noticeable latency.
 const MIC_FILL: Duration = Duration::from_millis(20);
+/// A failed attempt to open the devices is retried this often, so devices installed or
+/// enabled meanwhile are picked up.
+const RETRY: Duration = Duration::from_secs(5);
+/// How often the microphone buffer's counters are logged while it plays.
+const MIC_LOG: Duration = Duration::from_secs(10);
 
 type WinResult<T> = windows::core::Result<T>;
 
@@ -133,14 +139,21 @@ impl Drop for Speakers {
 /// The headset's microphone, played into an output device (a virtual cable).
 struct Microphone {
     name: String,
+    /// [`crate::config::Settings::microphone_device`] when it was opened.
+    setting: String,
     client: IAudioClient,
     render: IAudioRenderClient,
     buffer_frames: u32,
     samples: Vec<i16>,
+    /// The level of the microphone side applications record from, when it is Steam Streaming
+    /// Microphone's; see [`Microphone::limit_gain`].
+    capture_volume: Option<IAudioEndpointVolume>,
+    /// The gain was turned down (logged once).
+    gain_limited: bool,
 }
 
 impl Microphone {
-    fn open(device: &IMMDevice, name: String) -> WinResult<Self> {
+    fn open(device: &IMMDevice, name: String, setting: String) -> WinResult<Self> {
         // SAFETY: COM calls on live interfaces with valid arguments.
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
@@ -156,7 +169,49 @@ impl Microphone {
             let render: IAudioRenderClient = client.GetService()?;
             let buffer_frames = client.GetBufferSize()?;
             client.Start()?;
-            Ok(Self { name, client, render, buffer_frames, samples: Vec::new() })
+            Ok(Self {
+                name,
+                setting,
+                client,
+                render,
+                buffer_frames,
+                samples: Vec::new(),
+                capture_volume: None,
+                gain_limited: false,
+            })
+        }
+    }
+
+    /// Keeps Steam Streaming Microphone's recording side at no more than unity gain.
+    ///
+    /// Its level defaults to +30 dB, the top of its range (Steam's own streaming may set it
+    /// there too): the headset's microphone, whose speech peaks around -15 dBFS, came out of
+    /// it about 27 dB louder and hard clipped, a hundred thousand clipped samples in 40 s of
+    /// talking, which voice chat heard as harsh, barely intelligible distortion. The level is
+    /// checked again on every poll, since Steam can raise it while it runs; a lower level the
+    /// user chose is left alone.
+    fn limit_gain(&mut self) {
+        let Some(volume) = &self.capture_volume else { return };
+        // SAFETY: plain calls on a live endpoint volume interface.
+        let result = unsafe {
+            volume.GetMasterVolumeLevel().and_then(|db| {
+                if db > 0.0 {
+                    volume.SetMasterVolumeLevel(0.0, std::ptr::null()).map(|()| Some(db))
+                } else {
+                    Ok(None)
+                }
+            })
+        };
+        match result {
+            Ok(Some(db)) if !self.gain_limited => {
+                log::info!("audio: turned \"Microphone ({})\" down from +{db:.0} dB to 0 dB, which clipped the headset's voice", install::MICROPHONE.name);
+                self.gain_limited = true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("audio: cannot read or set the microphone level: {e}");
+                self.capture_volume = None;
+            }
         }
     }
 
@@ -195,8 +250,8 @@ struct Devices {
     speakers: Option<Speakers>,
     microphone: Option<Microphone>,
     /// The last attempt failed (and was reported); not retried until what is wanted, the
-    /// microphone device setting or the default output changes.
-    failed: Option<(Wanted, String, String)>,
+    /// microphone device setting or the default output changes, or [`RETRY`] passes.
+    failed: Option<((Wanted, String, String), Instant, String)>,
 }
 
 /// Keeps the timer resolution at 1 ms while audio streams (restored on drop).
@@ -234,11 +289,30 @@ pub fn run(bridge: &Arc<Bridge>, stop: &Arc<AtomicBool>) -> Result<(), String> {
     let mut devices = Devices::default();
     let mut timer = FineTimer(false);
     let mut last_poll: Option<Instant> = None;
+    let mut mic_log = (Instant::now(), bridge.mic_stats().0);
     while !stop.load(Ordering::Acquire) {
         if last_poll.is_none_or(|t| t.elapsed() >= POLL) {
             last_poll = Some(Instant::now());
             update(bridge, &enumerator, &mut devices);
             timer.set(devices.speakers.is_some() || devices.microphone.is_some());
+            if mic_log.0.elapsed() >= MIC_LOG {
+                // Counted since the last line, so a choppy microphone shows which it is:
+                // packets lost on the way, or arriving too unevenly for the buffer.
+                let (s, level) = bridge.mic_stats();
+                let p = mic_log.1;
+                if devices.microphone.is_some() && s.packets > p.packets {
+                    log::info!(
+                        "audio: microphone buffered {level:.1} ms; {} packets, {} lost, {} late, {} underruns, {} dropped / {} repeated frames",
+                        s.packets - p.packets,
+                        s.lost - p.lost,
+                        s.late - p.late,
+                        s.underruns - p.underruns,
+                        s.dropped_frames - p.dropped_frames,
+                        s.repeated_frames - p.repeated_frames,
+                    );
+                }
+                mic_log = (Instant::now(), s);
+            }
         }
         let mut error = None;
         if let Some(s) = &mut devices.speakers {
@@ -285,12 +359,16 @@ fn friendly_name(device: &IMMDevice) -> String {
     }
 }
 
-/// The active output device whose name contains `wanted` (case-insensitive).
-fn find_output(enumerator: &IMMDeviceEnumerator, wanted: &str) -> WinResult<Option<(IMMDevice, String)>> {
+/// The active device of `flow` whose name contains `wanted` (case-insensitive).
+fn find_device(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    wanted: &str,
+) -> WinResult<Option<(IMMDevice, String)>> {
     let wanted = wanted.to_lowercase();
     // SAFETY: enumeration of active endpoints.
     unsafe {
-        let all = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let all = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
         for i in 0..all.GetCount()? {
             let device = all.Item(i)?;
             let name = friendly_name(&device);
@@ -302,8 +380,61 @@ fn find_output(enumerator: &IMMDeviceEnumerator, wanted: &str) -> WinResult<Opti
     Ok(None)
 }
 
+/// The output device the headset's microphone plays into: the one the setting names, if it
+/// names one that exists, else Steam Streaming Microphone's.
+fn microphone_output(enumerator: &IMMDeviceEnumerator, setting: &str) -> WinResult<Option<(IMMDevice, String)>> {
+    if !setting.trim().is_empty() {
+        if let Some(found) = find_device(enumerator, eRender, setting.trim())? {
+            return Ok(Some(found));
+        }
+    }
+    find_device(enumerator, eRender, install::MICROPHONE.name)
+}
+
+/// For the GUI: the headset audio devices ([`install`]) that are missing, by name; empty when
+/// all are there. Runs on a thread of its own, where COM can be set up freely.
+pub fn missing_devices() -> Result<Vec<&'static str>, String> {
+    std::thread::spawn(|| {
+        // SAFETY: COM for this short-lived thread; the objects stay on it.
+        let enumerator: IMMDeviceEnumerator = unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| format!("COM: {e}"))?;
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| format!("audio devices: {e}"))?
+        };
+        let mut missing = Vec::new();
+        for (flow, name) in [
+            (eRender, install::SPEAKERS.name),
+            (eRender, install::MICROPHONE.name),
+            (eCapture, install::MICROPHONE.name),
+        ] {
+            let found = find_device(&enumerator, flow, name).map_err(|e| format!("cannot list audio devices: {e}"))?;
+            if found.is_none() && !missing.contains(&name) {
+                missing.push(name);
+            }
+        }
+        Ok(missing)
+    })
+    .join()
+    .unwrap_or_else(|_| Err("audio device check panicked".into()))
+}
+
+/// The level control of Steam Streaming Microphone's recording side.
+fn capture_volume(enumerator: &IMMDeviceEnumerator) -> Option<IAudioEndpointVolume> {
+    let found = find_device(enumerator, eCapture, install::MICROPHONE.name);
+    // SAFETY: activation of a live endpoint.
+    match found.and_then(|f| f.map(|(dev, _)| unsafe { dev.Activate(CLSCTX_ALL, None) }).transpose()) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("audio: cannot open the microphone level: {e}");
+            None
+        }
+    }
+}
+
 /// Opens and closes devices to match what the session wants.
 fn update(bridge: &Bridge, enumerator: &IMMDeviceEnumerator, d: &mut Devices) {
+    if let Some(m) = &mut d.microphone {
+        m.limit_gain();
+    }
     let wanted = bridge.wanted();
     let mic_setting = bridge.microphone_device();
     // SAFETY: plain COM call.
@@ -317,12 +448,12 @@ fn update(bridge: &Bridge, enumerator: &IMMDeviceEnumerator, d: &mut Devices) {
         log::info!("audio: default output device changed");
         d.speakers = None;
     }
-    if d.microphone.as_ref().is_some_and(|m| !m.name.to_lowercase().contains(&mic_setting.to_lowercase())) {
+    if d.microphone.as_ref().is_some_and(|m| m.setting != mic_setting) {
         d.microphone = None;
     }
     let have = Wanted { speakers: d.speakers.is_some(), microphone: d.microphone.is_some() };
     let key = (wanted, mic_setting.clone(), default_id.clone());
-    if have == wanted || d.failed.as_ref() == Some(&key) {
+    if have == wanted || d.failed.as_ref().is_some_and(|(k, t, _)| *k == key && t.elapsed() < RETRY) {
         return;
     }
 
@@ -345,7 +476,7 @@ fn update(bridge: &Bridge, enumerator: &IMMDeviceEnumerator, d: &mut Devices) {
     if wanted.microphone != have.microphone {
         d.microphone = None;
         if wanted.microphone {
-            match find_output(enumerator, &mic_setting) {
+            match microphone_output(enumerator, &mic_setting) {
                 Ok(Some((dev, name))) => {
                     if device_id(&dev).is_ok_and(|id| id == default_id) && wanted.speakers {
                         // It would loop the microphone back into the headset's speakers.
@@ -353,9 +484,12 @@ fn update(bridge: &Bridge, enumerator: &IMMDeviceEnumerator, d: &mut Devices) {
                             "\"{name}\" is the default output device; the headset microphone needs a separate one"
                         ));
                     } else {
-                        match Microphone::open(&dev, name.clone()) {
-                            Ok(m) => {
+                        match Microphone::open(&dev, name.clone(), mic_setting.clone()) {
+                            Ok(mut m) => {
                                 log::info!("audio: headset microphone plays into \"{name}\"");
+                                if name.contains(install::MICROPHONE.name) {
+                                    m.capture_volume = capture_volume(enumerator);
+                                }
                                 bridge.record_started();
                                 d.microphone = Some(m);
                             }
@@ -364,8 +498,14 @@ fn update(bridge: &Bridge, enumerator: &IMMDeviceEnumerator, d: &mut Devices) {
                     }
                 }
                 Ok(None) => errors.push(format!(
-                    "no output device named like \"{mic_setting}\" for the headset microphone: install a virtual \
-                     audio cable (e.g. VB-CABLE) or choose one in the settings"
+                    "no \"{}\" output device for the headset microphone{}: install the headset audio \
+                     devices in the Audio settings",
+                    install::MICROPHONE.name,
+                    if mic_setting.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (nor one named like \"{mic_setting}\")")
+                    },
                 )),
                 Err(e) => errors.push(format!("cannot list audio devices: {e}")),
             }
@@ -374,8 +514,11 @@ fn update(bridge: &Bridge, enumerator: &IMMDeviceEnumerator, d: &mut Devices) {
     let now = Wanted { speakers: d.speakers.is_some(), microphone: d.microphone.is_some() };
     let error = (!errors.is_empty()).then(|| errors.join("; "));
     if let Some(e) = &error {
-        log::error!("audio: {e}");
+        // Retries fail the same way until something changes: log that once.
+        if d.failed.as_ref().is_none_or(|(_, _, last)| last != e) {
+            log::error!("audio: {e}");
+        }
     }
-    d.failed = error.is_some().then_some(key);
+    d.failed = error.clone().map(|e| (key, Instant::now(), e));
     bridge.set_status(now, error);
 }

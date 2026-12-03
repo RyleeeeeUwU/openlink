@@ -32,7 +32,12 @@ const WELCOME_REPEAT: Duration = Duration::from_millis(500);
 /// a refresh rate picked in the desktop app or SteamVR applies at once.
 const SETTINGS_POLL: Duration = Duration::from_millis(100);
 /// Reserve the microphone buffer keeps against Wi-Fi jitter, on top of what the jitter needs.
-const MIC_MARGIN_MS: u32 = 10;
+/// Much more than the game audio's: the headset's Wi-Fi uplink is burstier than its downlink
+/// (power saving holds its packets back for tens of milliseconds), and with 10 ms every such
+/// burst emptied the buffer, which then played 20 ms or more of silence while it refilled.
+/// Voice chat cuts in and out unintelligibly that way, while 40 ms more latency on top of a
+/// voice app's own goes unnoticed.
+const MIC_MARGIN_MS: u32 = 40;
 
 #[derive(Debug, Clone, Default)]
 pub struct Status {
@@ -381,6 +386,16 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
     let mut last_settings_poll = Instant::now();
     let mut clock = ClockSync::default();
     let mut last_rx = Instant::now();
+    // Debug: `OPENLINK_MIC_DUMP=FILE` writes the headset's microphone as it arrives (48 kHz
+    // mono s16le, before the jitter buffer), to tell the headset's recording apart from what
+    // the PC does to it.
+    let mut mic_dump = std::env::var_os("OPENLINK_MIC_DUMP").and_then(|p| match std::fs::File::create(&p) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            log::warn!("cannot create the microphone dump {}: {e}", p.to_string_lossy());
+            None
+        }
+    });
     let mut last_ping = Instant::now();
     let mut rate_window = (Instant::now(), 0u32);
     let mut latency = LatencyMeter::default();
@@ -451,6 +466,10 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
         if let Some(p) = audio::parse(&buf[..n]) {
             if current == Some(from) && p.stream == audio::Stream::Microphone {
                 shared.audio_levels.microphone(p.pcm);
+                if let Some(f) = &mut mic_dump {
+                    use std::io::Write;
+                    let _ = f.write_all(p.pcm);
+                }
                 shared.mic.lock().unwrap().push(p.seq, p.pcm);
                 last_rx = Instant::now();
             }

@@ -6,6 +6,8 @@
 //! to the headset, no encoder and no UI: all of that lives in the server process so a crash or
 //! restart there never takes SteamVR down.
 
+#[cfg(windows)]
+mod audio;
 pub mod devices;
 #[cfg(any(target_os = "linux", windows))]
 pub mod direct_mode;
