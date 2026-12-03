@@ -70,6 +70,8 @@ pub struct Client {
     haptics: Receiver<HapticPulse>,
     video: Option<Receiver<video::Frame>>,
     speakers: Arc<Mutex<JitterBuffer>>,
+    /// Testing: video datagrams to throw away, in millionths ([`Client::simulate_video_loss`]).
+    video_loss_ppm: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Client {
@@ -92,11 +94,14 @@ impl Client {
 
         let rx_sock = sock.try_clone()?;
         let rx_state = state.clone();
+        let video_loss_ppm = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let rx_loss = video_loss_ppm.clone();
         std::thread::Builder::new()
             .name("openlink-rx".into())
             .spawn(move || {
                 let mut buf = [0u8; 2048];
                 let mut reassembler = video::Reassembler::default();
+                let mut rng = 0x9e37_79b9u32;
                 loop {
                     let n = match rx_sock.recv(&mut buf) {
                         Ok(n) => n,
@@ -105,6 +110,15 @@ impl Client {
                         Err(_) => return,
                     };
                     if video::is_video(&buf[..n]) {
+                        let loss = rx_loss.load(std::sync::atomic::Ordering::Relaxed);
+                        if loss > 0 {
+                            rng ^= rng << 13;
+                            rng ^= rng >> 17;
+                            rng ^= rng << 5;
+                            if rng % 1_000_000 < loss {
+                                continue;
+                            }
+                        }
                         on_video(&rx_sock, &mut reassembler, &buf[..n], &video_tx, &rx_state);
                         continue;
                     }
@@ -153,7 +167,16 @@ impl Client {
             haptics,
             video: Some(video),
             speakers,
+            video_loss_ppm,
         })
+    }
+
+    /// Testing: throws away this share of the video datagrams as they arrive, as a lossy
+    /// network would (`mock-headset --video-loss`), to exercise error correction and adaptive
+    /// bitrate without one.
+    pub fn simulate_video_loss(&self, percent: f32) {
+        let ppm = (percent.clamp(0.0, 100.0) * 10_000.0) as u32;
+        self.video_loss_ppm.store(ppm, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Game audio from the PC ([`audio::SPEAKER_CHANNELS`] interleaved, [`audio::SAMPLE_RATE`]),
@@ -228,6 +251,9 @@ impl Client {
                         lost_frames: st.video.lost_frames,
                         dropped_frames: st.video.dropped_frames,
                         decoder_overflows: st.video_overflow,
+                        shards: st.video.shards,
+                        shards_lost: st.video.shards_lost,
+                        recovered_frames: st.video.recovered_frames,
                     };
                     drop(st);
                     let _ = self.sock.send(&proto::encode(&HeadsetMessage::VideoStats(stats)));

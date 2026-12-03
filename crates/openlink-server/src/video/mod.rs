@@ -122,7 +122,7 @@ fn spawn_sender(sink: Option<Arc<HeadsetLink>>) -> std::sync::mpsc::SyncSender<(
                 sink.note_sent(info.present_ns, proto::time::monotonic_ns());
                 let start = Instant::now();
                 let mut sent = 0usize;
-                packetizer.packetize(&info, &bitstream, |d| {
+                packetizer.packetize(&info, &bitstream, sink.fec_percent(), |d| {
                     let due = Duration::from_secs_f64(sent as f64 * 8.0 / PACING_BPS);
                     while start.elapsed() < due {
                         std::hint::spin_loop();
@@ -155,7 +155,16 @@ struct Target {
     /// The headset's FOV, for the foveated quality falloff.
     fov: Option<[proto::Fov; 2]>,
     fps: f32,
+    /// The bitrate to start at. Not part of the comparison: adaptive bitrate changes it live
+    /// ([`encode::Encoder::set_bitrate`]), without a new pipeline.
     bitrate_bps: u64,
+}
+
+impl Target {
+    /// Whether `other` can be encoded by the pipeline made for `self`.
+    fn same_stream(&self, other: &Self) -> bool {
+        Self { bitrate_bps: other.bitrate_bps, ..*self } == *other
+    }
 }
 
 impl Target {
@@ -191,7 +200,11 @@ impl Target {
             foveation,
             fov,
             fps,
-            bitrate_bps: settings.bitrate_mbps as u64 * 1_000_000,
+            bitrate_bps: shared
+                .sink
+                .as_deref()
+                .filter(|s| s.headset().is_some())
+                .map_or(settings.bitrate_mbps as u64 * 1_000_000, HeadsetLink::video_bitrate_bps),
         }
     }
 
@@ -578,7 +591,7 @@ impl Stats {
     }
 
     /// The figures the statistics window shows.
-    fn summary(&self, target_mbps: u32) -> crate::stats::EncoderStats {
+    fn summary(&self, target_mbps: f32, max_mbps: u32, fec_percent: u8) -> crate::stats::EncoderStats {
         let secs = self.elapsed().as_secs_f64().max(1e-3);
         let n = self.frames.max(1) as f64;
         let ms = |d: Duration| (d.as_secs_f64() * 1e3) as f32;
@@ -586,7 +599,9 @@ impl Stats {
             at: Instant::now(),
             fps: (self.frames as f64 / secs) as f32,
             mbps: (self.bytes as f64 * 8.0 / secs / 1e6) as f32,
-            target_mbps: target_mbps as f32,
+            target_mbps,
+            max_mbps: max_mbps as f32,
+            fec_percent,
             kb_per_frame: (self.bytes as f64 / n / 1e3) as f32,
             max_kb: self.max_bytes as f32 / 1e3,
             idrs: self.idrs,
@@ -615,6 +630,8 @@ struct Connection<'a> {
     stats: Stats,
     /// For the statistics window, every second.
     window_stats: Stats,
+    /// The bitrate the encoder was last given.
+    bitrate_bps: u64,
     failed: bool,
     eye_layout: Option<String>,
     /// vrserver's process id, from the driver's hello.
@@ -653,6 +670,7 @@ impl<'a> Connection<'a> {
             sender: spawn_sender(shared.sink.clone()),
             stats: Stats::default(),
             window_stats: Stats::default(),
+            bitrate_bps: 0,
             failed: false,
             eye_layout: None,
             driver_pid: 0,
@@ -816,7 +834,7 @@ impl<'a> Connection<'a> {
             self.eye_layout = Some(layout);
         }
         let target = Target::current(self.shared);
-        if self.pipeline.as_ref().is_some_and(|p| p.requested != target) {
+        if self.pipeline.as_ref().is_some_and(|p| !p.requested.same_stream(&target)) {
             ctx.wait_idle();
             self.pipeline.take().unwrap().destroy(ctx);
         }
@@ -832,6 +850,8 @@ impl<'a> Connection<'a> {
             self.pipeline = Some(p);
         }
         let p = self.pipeline.as_mut().unwrap();
+        p.encoder.set_bitrate(target.bitrate_bps);
+        self.bitrate_bps = target.bitrate_bps;
 
         let t0 = Instant::now();
         // The overlay is drawn only if both its textures are known.
@@ -928,8 +948,9 @@ impl<'a> Connection<'a> {
         self.stats.add(meta, bytes, idr, encode, send_error);
         self.window_stats.add(meta, bytes, idr, encode, send_error);
         if self.window_stats.elapsed() >= Duration::from_secs(1) {
-            let target = self.shared.settings.lock().unwrap().bitrate_mbps;
-            let summary = self.window_stats.summary(target);
+            let max = self.shared.settings.lock().unwrap().bitrate_mbps;
+            let fec = self.shared.sink.as_deref().map_or(0, HeadsetLink::fec_percent);
+            let summary = self.window_stats.summary(self.bitrate_bps as f32 / 1e6, max, fec);
             let stats = self.shared.status.lock().unwrap().stats.clone();
             stats.lock().unwrap().encoder = Some(summary);
             self.window_stats = Stats::default();

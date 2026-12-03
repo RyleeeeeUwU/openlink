@@ -18,6 +18,7 @@
 
 pub mod audio;
 pub mod clock;
+pub mod fec;
 pub mod foveation;
 pub mod net;
 pub mod time;
@@ -29,7 +30,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: [u8; 4] = *b"OLNK";
 /// Bumped on any incompatible change to a message below.
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 
 /// [`HeadsetInfo::high_refresh_rates`] by model name, for the headset to probe before it has a
 /// `HeadsetInfo`.
@@ -516,6 +517,12 @@ pub struct HeadsetVideoStats {
     pub dropped_frames: u64,
     /// Complete frames dropped because the decoder fell behind.
     pub decoder_overflows: u64,
+    /// Data shards (datagrams' worth of frame data) of the frames that arrived or were given
+    /// up, and how many were missing ([`video::ReassemblyStats`]): the loss the parity covers.
+    pub shards: u64,
+    pub shards_lost: u64,
+    /// Frames rebuilt from parity.
+    pub recovered_frames: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

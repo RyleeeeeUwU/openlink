@@ -101,7 +101,7 @@ report `/proximity` false once they have neither moved (1 cm, 2°) nor been touc
 | Import | D3D11 opens the textures and copies each frame into NT-handle textures Vulkan imports | Vulkan imports the dmabufs directly |
 | Colour convert | compute shader to NV12 (Vulkan) | same |
 | Encode | Vulkan Video H.265, QP per frame chosen by the server; NVENC/AMF planned | Vulkan Video H.265, CBR; VA-API/NVENC planned |
-| Transport | UDP, slice-level packetisation; FEC and adaptive bitrate planned | same |
+| Transport | UDP, Reed-Solomon parity per 48 datagrams, adaptive bitrate | same |
 | Decode | `AMediaCodec` in low-latency mode on the Quest | same |
 | Display | OpenXR swapchain plus reprojection with the render pose | same |
 
@@ -255,6 +255,31 @@ Several frames arrived at once, overflowed the 4-frame queue to the decoder (eac
 waits for an IDR), and audio dropped out with them. With the lock: 89.4-90 pictures a second,
 no overflows, no audio underruns. Whether power-save is on had depended on what else on the
 headset held a lock, so streaming looked fine one day and broken the next.
+
+## Error correction and adaptive bitrate
+
+**Error correction.** A frame's datagrams (`protocol/src/video.rs`) go out in blocks of 48,
+each followed by its parity: a systematic Reed-Solomon erasure code over GF(2^8) with a Cauchy
+matrix (`protocol/src/fec.rs`), so any 48 of a block's datagrams rebuild it. Without parity, one
+lost datagram made the frame undecodable and every frame after it useless until an IDR, which
+is several times a normal frame and so often lost too on the link that lost the first one.
+The headset completes a block as soon as it has 48 of its datagrams and ignores parity that
+arrives after its frame is complete. Encoding is a few multiply-adds per byte from a
+64 KB table; rebuilding is Gauss-Jordan on at most a 20x20 matrix and only runs on loss.
+
+**Adaptive bitrate** (`server/src/abr.rs`). Once a second, from the headset's counters: a
+frame lost for good cuts the bitrate by a quarter; more than 3% of datagrams lost (even if all
+were rebuilt) or the network stage's median rising 50% (at least 5 ms) over its lowest in the
+last 20 seconds cuts it by a tenth, since Wi-Fi queues before it drops. After three clean
+seconds it rises 5% a second, up to the bitrate setting, and never goes below a quarter of
+it. The encoder applies a new bitrate with a rate control command in the next frame's coding
+scope (`Encoder::set_bitrate`; with `SoftRateControl` as the QP's new target), so there is
+no new session and no IDR. The parity follows the datagram loss, smoothed (up at once, down
+slowly): 5% plus three times the loss, at most 40%, since losses come in bursts.
+
+`mock-headset --video-loss PERCENT` throws away video datagrams at random. At 2% against a
+150 Mbit/s setting: 85% of frames lost a datagram and were rebuilt, 6 of 3400 could not be,
+and the bitrate settled between 75 and 120 Mbit/s.
 
 ## Statistics
 
@@ -427,5 +452,5 @@ link-local address (multicast loops back), and `mock-headset --usb` for the ADB 
    transport, decode and reprojection on the headset.
 4. **Windows (done, Vulkan Video).** The same pipeline over D3D11 shared textures, WASAPI
    audio. Next: testing on a real Quest and on NVIDIA/Intel, NVENC/AMF as alternatives.
-5. **Quality.** FEC and adaptive bitrate, foveated encoding (done), USB as a network link or through adb (done),
+5. **Quality.** FEC and adaptive bitrate (done), foveated encoding (done), USB as a network link or through adb (done),
    Quest Pro face/eye tracking, hand tracking with skeletal input.

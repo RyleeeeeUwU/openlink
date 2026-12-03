@@ -1,7 +1,7 @@
 //! A fake Quest for testing the PC side (server + SteamVR driver) without a headset.
 //!
 //! ```text
-//! mock-headset [SERVER_ADDR] [--rate HZ] [--delay-ms MS] [--spin-tilted] [--video-out PATH]
+//! mock-headset [SERVER_ADDR] [--rate HZ] [--delay-ms MS] [--spin-tilted] [--video-out PATH] [--video-loss PERCENT]
 //! ```
 //!
 //! * default: head gently sways, both controllers do fast Beat Saber style vertical swings
@@ -194,6 +194,7 @@ fn main() {
     let mut mic_tone = false;
     let mut usb = false;
     let mut usb_network: Option<u32> = None;
+    let mut video_loss = 0.0f32;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--rate" => rate = args.next().and_then(|v| v.parse().ok()).expect("--rate HZ"),
@@ -213,10 +214,12 @@ fn main() {
             "--mic-tone" => mic_tone = true,
             "--usb" => usb = true,
             "--usb-network" => usb_network = Some(args.next().and_then(|v| v.parse().ok()).expect("--usb-network IFINDEX")),
+            // Throw away this percentage of the video datagrams, as a lossy network would.
+            "--video-loss" => video_loss = args.next().and_then(|v| v.parse().ok()).expect("--video-loss PERCENT"),
             "--yaw-hz" => yaw_hz = args.next().and_then(|v| v.parse().ok()).expect("--yaw-hz HZ"),
             "-h" | "--help" => {
                 println!(
-                    "usage: mock-headset [SERVER_ADDR] [--rate HZ] [--delay-ms MS] [--spin-tilted] [--video-out PATH]"
+                    "usage: mock-headset [SERVER_ADDR] [--rate HZ] [--delay-ms MS] [--spin-tilted] [--video-out PATH] [--video-loss PERCENT]"
                 );
                 return;
             }
@@ -252,6 +255,7 @@ fn main() {
     };
 
     let mut client = Client::connect(addr).expect("open socket");
+    client.simulate_video_loss(video_loss);
     log::info!(
         "mock headset -> {addr} at {rate} Hz (delay {delay_ms} ms, spin_tilted {spin_tilted})"
     );
@@ -293,13 +297,16 @@ fn video_sink(
             let st = state.lock().unwrap().clone();
             let p = f.info.render_pose;
             log::info!(
-                "video: {:.1} fps, {:.1} Mbit/s, {idrs} IDR, total {} frames / {} lost / {} dropped / {} overflow; render pose {:.2?} {:.3?}",
+                "video: {:.1} fps, {:.1} Mbit/s, {idrs} IDR, total {} frames / {} rebuilt by FEC / {} lost / {} dropped / {} overflow, {} of {} datagrams lost; render pose {:.2?} {:.3?}",
                 count as f64 / elapsed,
                 bytes as f64 * 8.0 / elapsed / 1e6,
                 st.video.frames,
+                st.video.recovered_frames,
                 st.video.lost_frames,
                 st.video.dropped_frames,
                 st.video_overflow,
+                st.video.shards_lost,
+                st.video.shards,
                 p.position,
                 p.orientation,
             );

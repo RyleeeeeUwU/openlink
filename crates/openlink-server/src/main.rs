@@ -11,6 +11,7 @@
 // Without a console of its own; `main` attaches to the terminal it was started from, if any.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod abr;
 mod audio;
 mod config;
 mod encoder;

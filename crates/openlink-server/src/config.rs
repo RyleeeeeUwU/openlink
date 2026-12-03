@@ -24,7 +24,14 @@ pub enum ConnectionMode {
 #[serde(default)]
 pub struct Settings {
     pub codec: CodecPreference,
+    /// With `adaptive_bitrate`, the most the stream uses; otherwise what it uses.
     pub bitrate_mbps: u32,
+    /// Lower the bitrate while the network loses or queues datagrams, and raise it again
+    /// when it recovers (`abr.rs`). Applies live.
+    pub adaptive_bitrate: bool,
+    /// Send parity with every frame so the headset rebuilds lost datagrams instead of waiting
+    /// for the next IDR ([`openlink_protocol::fec`]). Applies live.
+    pub error_correction: bool,
     /// Encoded density at the centre of view, in percent of SteamVR's 100% render size (the
     /// panel enlarged for the lens, [`openlink_protocol::HeadsetInfo::encoded_size`]): 100 is
     /// 1:1. Applies live; SteamVR's render size does not depend on it. (Replaces
@@ -55,6 +62,8 @@ impl Default for Settings {
         Self {
             codec: CodecPreference::Auto,
             bitrate_mbps: 200,
+            adaptive_bitrate: true,
+            error_correction: true,
             // The centre 1:1 with SteamVR's 100% (Quest 3: 3172x3428 per eye at full resolution)...
             center_resolution_percent: 100,
             // ...and the periphery squeezed so the coded picture stays affordable (Quest 3:

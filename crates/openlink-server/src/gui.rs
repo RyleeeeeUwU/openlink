@@ -313,12 +313,23 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label("Bitrate");
+                ui.label(if d.adaptive_bitrate { "Maximum bitrate" } else { "Bitrate" });
                 ui.add(
                     egui::Slider::new(&mut d.bitrate_mbps, 20..=1000)
                         .suffix(" Mbps")
                         .logarithmic(true),
                 );
+                ui.end_row();
+
+                ui.label("");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut d.adaptive_bitrate, "Adaptive bitrate").on_hover_text(
+                        "Lowers the bitrate while the network loses or delays video, and raises it                          again, up to the bitrate above, once it is clean. Applies live.",
+                    );
+                    ui.checkbox(&mut d.error_correction, "Error correction").on_hover_text(
+                        "Sends parity with every frame (5% on a clean network, up to 40% while it                          loses packets), so the headset rebuilds lost packets instead of freezing                          until the next keyframe. Applies live.",
+                    );
+                });
                 ui.end_row();
 
                 ui.label("Center resolution");

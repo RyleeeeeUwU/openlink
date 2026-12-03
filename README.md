@@ -46,7 +46,7 @@ headset-side rows only differ where the PC side does.
 | Wired streaming (USB) | ✅ USB network link tested with a Quest 3 (no developer mode needed, 0 lost frames); ADB path tested with the mock headset | ❔ Untested (same code) |
 | SteamVR dashboard | ✅ Works correctly | 🟡 Functional, but jitters and glitches a lot |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
-| High performance | 🟡 Full-resolution 90 fps on an RX 6800; no error correction or adaptive bitrate | 🟡 Full-resolution 90 fps on RX 6000+; no error correction or adaptive bitrate |
+| High performance | ✅ Full-resolution 90 fps on an RX 6800; error correction and adaptive bitrate | ✅ Full-resolution 90 fps on RX 6000+; error correction and adaptive bitrate (tested with the mock headset's simulated loss) |
 | Guided GUI setup | 📋 Planned | 📋 Planned |
 | Better GUI | 🟡 Compact status, settings and a statistics window; settings layout still needs work | 🟡 Compact status, settings and a statistics window; settings layout still needs work |
 | Quest GUI | 📋 Planned | 📋 Planned |
@@ -74,8 +74,12 @@ What the rows mean:
   to the stream.
 - **High performance:** measured on an RX 6800 under Windows: convert 1–1.6 ms and encode
   10.3 ms per frame, overlapped (3.3 ms encode with foveated encoding). An RTX 4060 Laptop GPU
-  encodes a full-size frame (4128x2208, 120 Mbit/s) in 5.7 ms (`--encode-selftest`). Missing:
-  forward error correction and adaptive bitrate, so a link that drops packets shows glitches.
+  encodes a full-size frame (4128x2208, 120 Mbit/s) in 5.7 ms (`--encode-selftest`). Every
+  frame carries Reed-Solomon parity (5% on a clean link, up to 40% while it loses packets), so
+  the headset rebuilds lost packets instead of freezing until the next keyframe: with 2% of the
+  packets thrown away at random, 85% of frames needed rebuilding and 6 in 3400 could not be.
+  Adaptive bitrate backs off while the network loses or delays video and returns to the bitrate
+  setting once it is clean, without a keyframe.
 - **Guided GUI setup:** install the driver from the desktop app instead of
   `scripts/install-driver.sh` (`.ps1` on Windows), and walk through pairing the headset.
 - **Better GUI:** the `openlink` window shows the driver, the headset and how it is connected,
@@ -141,9 +145,10 @@ broadcast; to point it at a specific PC instead, run
 
 - Connect the PC to the router by Ethernet and the headset over 5 GHz or 6 GHz Wi-Fi, ideally in
   the same room as the access point.
-- Start around 150–200 Mbps and raise the bitrate (desktop app, applies on the next connection)
-  while the stream stays free of stutter and artifacts. There is no adaptive bitrate or error
-  correction yet, so a link that drops packets shows it as glitches.
+- Start around 150–200 Mbps and raise the bitrate while the stream stays free of stutter and
+  artifacts. With adaptive bitrate on (the default) the setting is the most the stream uses: it
+  backs off while the network loses or delays video, and the statistics window shows where it
+  is holding. Error correction (also on by default) rebuilds the occasional lost packet.
 
 **USB cable.** Pick "USB cable" in the desktop app and save, plug the headset into the PC and
 start the app on it. It tries the cable before it looks on the LAN, in two ways:
@@ -159,7 +164,7 @@ start the app on it. It tries the cable before it looks on the LAN, in two ways:
 The status line shows which is in use, or what is missing. This mode is wired only: headsets on
 Wi-Fi are ignored.
 
-- A cable does not lose packets, so the lack of error correction does not show here.
+- A cable does not lose packets: error correction costs its 5% of parity and nothing else.
 - Use a USB 3 cable and port. The USB network link reaches hundreds of Mbit/s on USB 3; through
   ADB, its throughput rather than the cable's sets how high the bitrate can go, and USB 2 tops
   out well below the default 200 Mbit/s either way.

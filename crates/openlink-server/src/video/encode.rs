@@ -195,6 +195,13 @@ impl SoftRateControl {
         self.qp.round() as i32
     }
 
+    /// A new target bitrate (adaptive bitrate): the QP follows within a few frames.
+    fn set_bitrate(&mut self, bitrate_bps: u64, fps: f32, vbv_ms: u32) {
+        self.target = bitrate_bps as f64 / 8.0 / fps.max(1.0) as f64;
+        self.budget = (bitrate_bps as f64 / 8.0 * vbv_ms as f64 / 1000.0).max(self.target);
+        self.excess = self.excess.min(self.budget);
+    }
+
     /// A frame of `bytes` was encoded at [`Self::qp`]; choose the next QP. Every 6 QP halves
     /// the size, so the frame's distance from the target is `6 * log2(bytes / target)` QP.
     /// Half of that is applied (scene changes would otherwise make it oscillate), plus a push
@@ -429,6 +436,11 @@ pub struct Encoder {
     fence: vk::Fence,
     rc_mode: vk::VideoEncodeRateControlModeFlagsKHR,
     rc_layer: vk::VideoEncodeRateControlLayerInfoKHR<'static>,
+    /// A bitrate asked for with [`Encoder::set_bitrate`], applied with the next frame.
+    next_bitrate: Option<u64>,
+    /// The implementation's highest bitrate, and the frame rate (for [`SoftRateControl`]).
+    max_bitrate: u64,
+    fps: f32,
     /// The QP limits in effect (none unless [`SoftRateControl`] sets them), chained to
     /// `rc_layer`.
     rc_layer_h265: vk::VideoEncodeH265RateControlLayerInfoKHR<'static>,
@@ -840,6 +852,9 @@ impl Encoder {
             fence,
             rc_mode,
             rc_layer,
+            next_bitrate: None,
+            max_bitrate: caps.encode.max_bitrate.max(1),
+            fps: cfg.fps,
             rc_layer_h265: qp_limit_layer(None),
             rc_h265,
             vbv_ms,
@@ -863,6 +878,21 @@ impl Encoder {
     /// The next frame will be an IDR (e.g. after the client reports loss).
     pub fn request_idr(&mut self) {
         self.idr_requested = true;
+    }
+
+    /// Changes the bitrate from the next frame on, without a new session or an IDR (adaptive
+    /// bitrate). With the implementation's rate control this is a rate control command in the
+    /// next frame's coding scope; with [`SoftRateControl`] a new target for the QP.
+    pub fn set_bitrate(&mut self, bitrate_bps: u64) {
+        let bitrate = bitrate_bps.clamp(1_000_000, self.max_bitrate);
+        let current = self.next_bitrate.unwrap_or(self.rc_layer.average_bitrate);
+        if bitrate == current {
+            return;
+        }
+        self.next_bitrate = Some(bitrate);
+        if let Some(rc) = &mut self.soft_rc {
+            rc.set_bitrate(bitrate, self.fps, self.vbv_ms);
+        }
     }
 
     /// The rate control state for `layers`. Each layer must have its
@@ -1036,6 +1066,25 @@ impl Encoder {
         let qp_limits = self.soft_rc.as_ref().filter(|_| self.rc_mode != vk::VideoEncodeRateControlModeFlagsKHR::DISABLED);
         let next_h265 = qp_limits.map_or(self.rc_layer_h265, |rc| qp_limit_layer(Some(rc.qp())));
         let (mut layer, mut layer_next) = (self.rc_layer, self.rc_layer);
+        // A new bitrate (adaptive bitrate) goes in with this frame's rate control command.
+        // Without the implementation's rate control (`DISABLED`, `DEFAULT`) only
+        // `SoftRateControl` sees it.
+        let implementation_rc = self.rc_mode != vk::VideoEncodeRateControlModeFlagsKHR::DISABLED
+            && self.rc_mode != vk::VideoEncodeRateControlModeFlagsKHR::DEFAULT;
+        let new_bitrate = self.next_bitrate.take();
+        match new_bitrate {
+            Some(b) if implementation_rc => {
+                layer_next.average_bitrate = b;
+                layer_next.max_bitrate = b;
+            }
+            Some(b) => {
+                // Nothing to tell the implementation; just remember it.
+                self.rc_layer.average_bitrate = b;
+                self.rc_layer.max_bitrate = b;
+            }
+            None => {}
+        }
+        let new_bitrate = new_bitrate.filter(|_| implementation_rc);
         // Chained even without QP limits: see `rate_control_info`.
         layer.p_next = (&raw const self.rc_layer_h265).cast();
         layer_next.p_next = (&raw const next_h265).cast();
@@ -1054,7 +1103,7 @@ impl Encoder {
         }
         let control_flags = if reset_here {
             vk::VideoCodingControlFlagsKHR::RESET | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
-        } else if qp_limits.is_some() && !same_qp_limits(&next_h265, &self.rc_layer_h265) {
+        } else if new_bitrate.is_some() || (qp_limits.is_some() && !same_qp_limits(&next_h265, &self.rc_layer_h265)) {
             vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
         } else {
             vk::VideoCodingControlFlagsKHR::empty()
@@ -1121,6 +1170,10 @@ impl Encoder {
                 (vq.cmd_control_video_coding_khr)(self.cmd, &control);
             }
             self.rc_layer_h265 = next_h265;
+            if let Some(b) = new_bitrate {
+                self.rc_layer.average_bitrate = b;
+                self.rc_layer.max_bitrate = b;
+            }
             d.cmd_begin_query(self.cmd, self.query_pool, 0, vk::QueryControlFlags::empty());
             (ctx.video_encode.cmd_encode_video_khr)(self.cmd, &encode_info);
             d.cmd_end_query(self.cmd, self.query_pool, 0);

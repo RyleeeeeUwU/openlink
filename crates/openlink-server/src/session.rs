@@ -7,6 +7,7 @@
 //! * **driver**: receives heartbeats and haptics from the SteamVR driver and routes haptics to
 //!   the headset.
 
+use crate::abr::{self, Abr};
 use crate::config::{ConnectionMode, Settings};
 use crate::stats::{self, HeadsetRates, LatencyStats, Stats};
 use openlink_protocol::{
@@ -148,6 +149,8 @@ struct Shared {
     /// PC clock), so the headset's report of a frame splits its latency into the PC's share
     /// and the network's.
     sent: Mutex<std::collections::VecDeque<(i64, i64)>>,
+    /// The bitrate and parity the video uses now (`abr.rs`).
+    abr: Mutex<Abr>,
     stop: AtomicBool,
 }
 
@@ -181,6 +184,16 @@ impl HeadsetLink {
     /// Whether an IDR was requested since the last call.
     pub fn take_idr_request(&self) -> bool {
         self.shared.idr_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// The bitrate to encode at now: the setting, or less while adaptive bitrate has backed off.
+    pub fn video_bitrate_bps(&self) -> u64 {
+        self.shared.abr.lock().unwrap().bitrate_bps()
+    }
+
+    /// Parity to send with each frame, in percent of its datagrams.
+    pub fn fec_percent(&self) -> u8 {
+        self.shared.abr.lock().unwrap().fec_percent()
     }
 
     /// What the connected headset streams; `None` while none is connected.
@@ -221,6 +234,7 @@ impl Session {
         driver_sock.set_read_timeout(Some(Duration::from_millis(100)))?;
 
         let audio_levels = status.lock().unwrap().audio.levels.clone();
+        let abr = Abr::new(settings_max_bps(&settings.lock().unwrap()));
         let shared = Arc::new(Shared {
             audio_levels,
             status,
@@ -231,6 +245,7 @@ impl Session {
             mic: Mutex::new(JitterBuffer::new(audio::MIC_CHANNELS, MIC_MARGIN_MS)),
             idr_requested: AtomicBool::new(false),
             sent: Mutex::new(std::collections::VecDeque::new()),
+            abr: Mutex::new(abr),
             stop: AtomicBool::new(false),
         });
 
@@ -527,6 +542,7 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
                 log::info!("headset {} connected from {from}", info.model);
                 clock = ClockSync::default();
                 shared.idr_requested.store(true, Ordering::Release);
+                *shared.abr.lock().unwrap() = Abr::new(settings_max_bps(&shared.settings.lock().unwrap()));
             }
             if current != Some(from) {
                 shared.mic.lock().unwrap().reset();
@@ -651,7 +667,30 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
                 second.idr_requests += 1;
                 shared.idr_requested.store(true, Ordering::Release);
             }
-            HeadsetMessage::VideoStats(v) => headset_video_stats(&mut stats.lock().unwrap(), v),
+            HeadsetMessage::VideoStats(v) => {
+                let second = {
+                    let mut stats = stats.lock().unwrap();
+                    headset_video_stats(&mut stats, v)
+                        .map(|s| abr::Second { network_ms: stats.latency.map(|l| l.network_ms).filter(|&ms| ms > 0.0), ..s })
+                };
+                if let Some(second) = second {
+                    let settings = shared.settings.lock().unwrap().clone();
+                    let mut abr = shared.abr.lock().unwrap();
+                    let before = abr.bitrate_bps();
+                    abr.update(second, settings_max_bps(&settings), settings.adaptive_bitrate, settings.error_correction);
+                    if abr.bitrate_bps() < before {
+                        log::info!(
+                            "adaptive bitrate: {} -> {} Mbps ({} of {} datagrams lost, {} frames lost for good, network {:?} ms)",
+                            before / 1_000_000,
+                            abr.bitrate_bps() / 1_000_000,
+                            second.shards_lost,
+                            second.shards,
+                            second.lost_frames,
+                            second.network_ms
+                        );
+                    }
+                }
+            }
             HeadsetMessage::Disconnect => {
                 log::info!("headset {from} disconnected");
                 disconnect(shared, &driver_sock, &mut clock);
@@ -719,10 +758,17 @@ impl SecondStats {
     }
 }
 
-/// Turns the headset's running video counters into rates over the time since its last report.
-fn headset_video_stats(stats: &mut Stats, v: HeadsetVideoStats) {
+/// The bitrate setting, in bits a second.
+fn settings_max_bps(s: &Settings) -> u64 {
+    s.bitrate_mbps as u64 * 1_000_000
+}
+
+/// Turns the headset's running video counters into rates over the time since its last report;
+/// returns the differences, for adaptive bitrate (`None` for the first report).
+fn headset_video_stats(stats: &mut Stats, v: HeadsetVideoStats) -> Option<abr::Second> {
     let h = stats.headset.get_or_insert_with(HeadsetRates::default);
     let now = Instant::now();
+    let mut second = None;
     if let Some(at) = h.at {
         let secs = (now - at).as_secs_f32().max(0.1);
         let last = h.last;
@@ -733,10 +779,24 @@ fn headset_video_stats(stats: &mut Stats, v: HeadsetVideoStats) {
             h.lost_per_s = rate(v.lost_frames, last.lost_frames);
             h.dropped_per_s = rate(v.dropped_frames, last.dropped_frames);
             h.overflow_per_s = rate(v.decoder_overflows, last.decoder_overflows);
+            h.shard_loss_percent = if v.shards > last.shards {
+                v.shards_lost.saturating_sub(last.shards_lost) as f32 * 100.0 / (v.shards - last.shards) as f32
+            } else {
+                0.0
+            };
+            h.recovered_per_s = rate(v.recovered_frames, last.recovered_frames);
+            second = Some(abr::Second {
+                frames: v.frames - last.frames,
+                lost_frames: v.lost_frames.saturating_sub(last.lost_frames),
+                shards: v.shards.saturating_sub(last.shards),
+                shards_lost: v.shards_lost.saturating_sub(last.shards_lost),
+                network_ms: None,
+            });
         }
     }
     h.last = v;
     h.at = Some(now);
+    second
 }
 
 /// Smooths per-frame present-to-photon latencies (median over a window) and decides when

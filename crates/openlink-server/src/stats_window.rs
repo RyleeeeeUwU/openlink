@@ -238,6 +238,15 @@ fn diagnosis(ui: &mut egui::Ui, v: &View) {
                     format!("The stream uses {:.0} Mbit/s, well over the {:.0} asked for.", e.mbps, e.target_mbps),
                 ));
             }
+            if e.target_mbps < e.max_mbps * 0.9 {
+                findings.push((
+                    Severity::Warn,
+                    format!(
+                        "Adaptive bitrate is holding the stream at {:.0} of {:.0} Mbit/s because the network lost or delayed video.",
+                        e.target_mbps, e.max_mbps
+                    ),
+                ));
+            }
             if e.send_errors > 0 {
                 findings.push((
                     Severity::Warn,
@@ -250,7 +259,7 @@ fn diagnosis(ui: &mut egui::Ui, v: &View) {
                 findings.push((
                     Severity::Bad,
                     format!(
-                        "{:.1} frames a second arrive incomplete on the headset (and {:.1} more are dropped waiting for the next keyframe): the network loses packets. Lower the bitrate, move closer to the access point, or use 5/6 GHz or the USB cable.",
+                        "{:.1} frames a second arrive incomplete on the headset, more than error correction rebuilds (and {:.1} more are dropped waiting for the next keyframe): the network loses packets. Lower the bitrate, move closer to the access point, or use 5/6 GHz or the USB cable.",
                         h.lost_per_s, h.dropped_per_s
                     ),
                 ));
@@ -557,13 +566,30 @@ fn encoder(ui: &mut egui::Ui, v: &View) {
         row(
             ui,
             "Bitrate",
-            "Measured over the last second, against what the settings ask for.",
+            "Measured over the last second, against what the encoder is asked for: the bitrate setting, or less while adaptive bitrate has backed off.",
             graded(
                 e.mbps / e.target_mbps.max(1.0),
                 1.15,
                 1.3,
                 format!("{:.1} Mbit/s (asked {:.0})", e.mbps, e.target_mbps),
             ),
+        );
+        row(
+            ui,
+            "Adaptive bitrate",
+            "What the encoder is asked for, of the bitrate setting. It backs off while the headset reports lost or delayed video and creeps back up after a few clean seconds.",
+            graded(
+                1.0 - e.target_mbps / e.max_mbps.max(1.0),
+                0.1,
+                0.4,
+                format!("{:.0} of {:.0} Mbit/s", e.target_mbps, e.max_mbps),
+            ),
+        );
+        row(
+            ui,
+            "Error correction",
+            "Parity sent with every frame, in percent of its packets: the headset rebuilds up to that many lost packets per block without a keyframe. It rises with the packet loss.",
+            if e.fec_percent == 0 { RichText::new("off") } else { RichText::new(format!("{}% parity", e.fec_percent)) },
         );
         row(
             ui,
@@ -623,6 +649,17 @@ fn headset(ui: &mut egui::Ui, v: &View) {
         );
         row(
             ui,
+            "Packet loss",
+            "Video packets lost on the network, and frames that lost some and were rebuilt from the error correction's parity (no glitch).",
+            graded(
+                h.shard_loss_percent,
+                0.5,
+                5.0,
+                format!("{:.2}%, {:.1} frames rebuilt/s", h.shard_loss_percent, h.recovered_per_s),
+            ),
+        );
+        row(
+            ui,
             "Decoder overflow",
             "Frames dropped because the headset's decoder fell behind.",
             graded(h.overflow_per_s, 0.0, 1.0, format!("{:.1}/s", h.overflow_per_s)),
@@ -661,13 +698,15 @@ fn graphs(ui: &mut egui::Ui, v: &View) {
     let refresh = v.refresh;
     // Name, unit, the row's value, the dashed reference line, colour.
     type Graph = (&'static str, &'static str, fn(&Row) -> Option<f32>, Option<f32>, Color32);
-    let graphs: [Graph; 10] = [
+    let graphs: [Graph; 12] = [
         ("Game frames", "/s", |r| r.game_fps, refresh, STAGE_COLORS[0]),
         ("Game GPU", "ms", |r| r.game_gpu_ms, budget, STAGE_COLORS[0]),
         ("Game frame interval", "ms", |r| r.game_frame_ms, budget, STAGE_COLORS[0]),
         ("Convert + encode", "ms", |r| r.encode_ms, budget, STAGE_COLORS[1]),
         ("Bitrate", "Mbit/s", |r| r.mbps, None, STAGE_COLORS[1]),
+        ("Adaptive bitrate", "Mbit/s", |r| r.target_mbps, None, STAGE_COLORS[1]),
         ("Network", "ms", |r| r.network_ms, None, STAGE_COLORS[2]),
+        ("Packet loss", "%", |r| r.shard_loss_percent, None, STAGE_COLORS[2]),
         ("Lost frames", "/s", |r| r.lost_per_s, None, RED),
         ("Decode", "ms", |r| r.decode_ms, budget, STAGE_COLORS[4]),
         ("Frames shown", "/s", |r| r.displayed_fps, refresh, STAGE_COLORS[5]),
