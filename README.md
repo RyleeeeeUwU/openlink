@@ -30,6 +30,8 @@ current head pose. Head and controller tracking, buttons and haptics flow back. 
 in the headset and its microphone appears on the PC.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Current status: 🟡 Functional, with caveats
+
 ## Road to 1.0.0
 
 What 1.0.0 needs, and where each operating system stands. The Quest app is the same for both, so
@@ -43,16 +45,16 @@ headset-side rows only differ where the PC side does.
 | Wi-Fi streaming | ✅ Done | ✅ Done |
 | Wired streaming (USB) | ✅ USB network link tested with a Quest 3 (no developer mode needed, 0 lost frames); ADB path tested with the mock headset | ❔ Untested (same code) |
 | SteamVR dashboard | ✅ Works correctly | 🟡 Functional, but jitters and glitches a lot |
-| SteamVR throttling behavior support | 📋 Planned | 📋 Planned |
+| SteamVR throttling behavior support | ✅ Done | ✅ Done |
 | High performance | 🟡 Full-resolution 90 fps on an RX 6800; no error correction or adaptive bitrate | 🟡 Full-resolution 90 fps on RX 6000+; no error correction or adaptive bitrate |
 | Guided GUI setup | 📋 Planned | 📋 Planned |
 | Better GUI | 🟡 Status and settings work; layout needs rework | 🟡 Status and settings work; layout needs rework |
 | Quest GUI | 📋 Planned | 📋 Planned |
 | AMD GPU support | ✅ Done (RX 6800) | ✅ Done (RADV, RX 6000+) |
-| NVIDIA GPU support | 🟡 RTX 4060 Laptop GPU streams to a Quest 3 at 90 fps, 0 lost (encode 4.0–4.9 ms, was 40 ms); SteamVR's compositor, unpaced there (~230 presents/s), is now held to vsync by the driver, so it encodes 90 fps too | ❔ Untested |
-| Battery status in SteamVR | 🟡 Headset works; Quest controllers' charge is not available to apps | 🟡 Headset works; Quest controllers' charge is not available to apps |
+| NVIDIA GPU support | ✅ Done (RTX 4060 Laptop) | ❌ Currently not functional |
+| Battery status in SteamVR | ✅ Done | ✅ Done |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
-| Refresh rate picked live in SteamVR or the desktop app | ❔ Untested | ✅ Done |
+| Refresh rate picked live in SteamVR or the desktop app | ✅ Done | ✅ Done |
 | Statistics screen | 📋 Planned | 📋 Planned |
 
 What the rows mean:
