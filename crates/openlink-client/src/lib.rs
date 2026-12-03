@@ -18,7 +18,7 @@ use openlink_protocol::{
     self as proto,
     audio::{self, JitterBuffer, Packetizer},
     time::monotonic_ns,
-    video, Batteries, ControllerModel, HapticPulse, HeadsetInfo, HeadsetMessage,
+    video, Batteries, ControllerModel, HapticPulse, HeadsetInfo, HeadsetMessage, HeadsetVideoStats,
     ServerMessage, StreamConfig, TrackingSample,
 };
 use std::net::{SocketAddr, UdpSocket};
@@ -47,6 +47,8 @@ pub trait TrackingSource {
 /// How often the battery and controllers are reported. They change slowly, and resending
 /// regularly also makes up for a lost datagram.
 pub const STATUS_PERIOD: Duration = Duration::from_secs(5);
+/// How often the video counters are reported, for the desktop app's statistics.
+pub const STATS_PERIOD: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Default)]
 pub struct ClientState {
@@ -193,6 +195,7 @@ impl Client {
         let mut last_hello: Option<Instant> = None;
         let mut seq = 0u32;
         let mut last_status: Option<Instant> = None;
+        let mut last_stats: Option<Instant> = None;
 
         while !stop.load(Ordering::Acquire) {
             let welcomed = self.state.lock().unwrap().welcome.is_some();
@@ -217,8 +220,21 @@ impl Client {
                         let _ = self.sock.send(&proto::encode(&HeadsetMessage::Controllers(c)));
                     }
                 }
+                if last_stats.is_none_or(|t| t.elapsed() >= STATS_PERIOD) {
+                    last_stats = Some(Instant::now());
+                    let st = self.state.lock().unwrap();
+                    let stats = HeadsetVideoStats {
+                        frames: st.video.frames,
+                        lost_frames: st.video.lost_frames,
+                        dropped_frames: st.video.dropped_frames,
+                        decoder_overflows: st.video_overflow,
+                    };
+                    drop(st);
+                    let _ = self.sock.send(&proto::encode(&HeadsetMessage::VideoStats(stats)));
+                }
             } else {
                 last_status = None; // report straight away once welcomed (again)
+                last_stats = None;
             }
             while let Ok(p) = self.haptics.try_recv() {
                 source.haptics(p);

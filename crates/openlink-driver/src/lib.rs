@@ -20,6 +20,8 @@ pub mod presence;
 pub mod render_pose;
 pub mod state;
 #[cfg(any(target_os = "linux", windows))]
+mod stats;
+#[cfg(any(target_os = "linux", windows))]
 mod video;
 
 use devices::{controller_serial, Controller, Hmd, HMD_SERIAL};

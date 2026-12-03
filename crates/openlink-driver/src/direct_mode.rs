@@ -131,6 +131,8 @@ struct Compositor {
     last_texture: SharedTextureHandle_t,
     new_content: u32,
     repeated_content: u32,
+    /// Running totals for the statistics ([`counters`]).
+    totals: Counters,
     /// Vsync count at the last present, the last vsync interval that held more than one
     /// present, and how many consecutive intervals did (see [`PACE_PRESENTS`]).
     last_present_vsync: u64,
@@ -145,6 +147,7 @@ impl Default for Compositor {
             last_texture: 0,
             new_content: 0,
             repeated_content: 0,
+            totals: Counters::default(),
             last_present_vsync: 0,
             doubled_vsync: 0,
             doubled_streak: 0,
@@ -167,6 +170,27 @@ static COMPOSITOR: Mutex<Option<Compositor>> = Mutex::new(None);
 fn with<R>(f: impl FnOnce(&mut Compositor) -> R) -> R {
     let mut g = COMPOSITOR.lock().unwrap();
     f(g.get_or_insert_with(Compositor::default))
+}
+
+/// Running totals since the driver started, for rates over the statistics' period.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Counters {
+    pub presents: u64,
+    /// Presents whose streamed layer was a new picture, and those that repeated the last one.
+    pub new: u64,
+    pub repeated: u64,
+    pub frames_sent: u64,
+    pub starved: u64,
+}
+
+pub fn counters() -> Counters {
+    with(|c| Counters { frames_sent: c.frames_sent, starved: c.starved, ..c.totals })
+}
+
+/// Whether `PostPresent` holds the compositor until vsync, and the running application's
+/// throttling (frames skipped per frame).
+pub fn pacing() -> (bool, u32) {
+    (PACE_PRESENTS.load(Ordering::Acquire), FRAMES_TO_THROTTLE.load(Ordering::Acquire))
 }
 
 pub fn stats() -> CompositorStats {
@@ -429,8 +453,10 @@ unsafe extern "C" fn present(_this: *mut c_void, sync_texture: SharedTextureHand
             {
                 if base[0].hTexture == c.last_texture {
                     c.repeated_content += 1;
+                    c.totals.repeated += 1;
                 } else {
                     c.new_content += 1;
+                    c.totals.new += 1;
                     c.last_texture = base[0].hTexture;
                 }
                 // SteamVR's own layer, over an application's scene. Without an application it
@@ -450,6 +476,7 @@ unsafe extern "C" fn present(_this: *mut c_void, sync_texture: SharedTextureHand
             }
             c.layer_counts.push_back(layers.len());
             c.presents.push_back(now);
+            c.totals.presents += 1;
             pace_check(c);
             while c.presents.len() > 512 {
                 c.presents.pop_front();

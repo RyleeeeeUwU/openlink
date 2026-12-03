@@ -95,6 +95,16 @@ impl Host {
         )
     }
 
+    /// SteamVR's timing of its last `out.len()` compositor frames, oldest first, with each
+    /// struct's `m_nSize` set to `size`. False if SteamVR has none or refuses the size.
+    pub fn frame_timings(&self, out: &mut [Compositor_FrameTiming], size: u32) -> bool {
+        for t in out.iter_mut() {
+            *t = Compositor_FrameTiming { m_nSize: size, ..Default::default() };
+        }
+        // SAFETY: valid interface; the array has the length we pass.
+        unsafe { call!(self.server, GetFrameTimings, out.as_mut_ptr(), out.len() as u32) }
+    }
+
     /// SteamVR's own prediction of every device, `seconds` from now (diagnostics).
     pub fn raw_poses(&self, seconds: f32) -> Vec<TrackedDevicePose_t> {
         let mut poses = vec![TrackedDevicePose_t::default(); 16];

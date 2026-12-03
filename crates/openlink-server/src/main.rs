@@ -4,12 +4,21 @@
 //! `openlink --headless` runs the session without a window (for servers or debugging).
 //! While a headset is connected, its audio reaches the PC (see [`audio`]).
 //! `openlink --dump-video PATH` also writes every encoded frame to PATH as raw H.265.
+//!
+//! On Windows it is a windowed program, so opening it does not also open a terminal; its log
+//! is in the statistics window. Started from a terminal, it writes its log there too.
+
+// Without a console of its own; `main` attaches to the terminal it was started from, if any.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod audio;
 mod config;
 mod encoder;
 mod gui;
+mod logbuf;
 mod session;
+mod stats;
+mod stats_window;
 mod usb;
 #[cfg(any(target_os = "linux", windows))]
 mod video;
@@ -19,7 +28,9 @@ use session::{Session, Status};
 use std::sync::{Arc, Mutex};
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    #[cfg(windows)]
+    attach_parent_console();
+    logbuf::init();
 
     let args: Vec<String> = std::env::args().collect();
     // The GUI's "Install audio devices", run elevated: installs and exits.
@@ -97,4 +108,15 @@ fn main() {
         log::error!("GUI failed: {e}");
     }
     drop(session);
+}
+
+/// Windows: a windowed program has no terminal, so its log and `--headless` or self-test
+/// output would go nowhere when started from one. Attaching to the parent's console (if it has
+/// one; none when started from Explorer) sends them there. The shell does not wait for a
+/// windowed program, so its prompt may come back before the output.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    // SAFETY: plain call; failing just means there is no console to attach to.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }

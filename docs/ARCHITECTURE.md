@@ -256,6 +256,26 @@ waits for an IDR), and audio dropped out with them. With the lock: 89.4-90 pictu
 no overflows, no audio underruns. Whether power-save is on had depended on what else on the
 headset held a lock, so streaming looked fine one day and broken the next.
 
+## Statistics
+
+The desktop app's statistics window (`server/src/stats_window.rs`) shows each stage of the
+stream from figures measured where that stage runs, gathered in `server/src/stats.rs`:
+
+- **SteamVR and the game**: the driver sends `FromDriver::Stats` every second
+  (`driver/src/stats.rs`): presents, new versus repeated pictures (a repeat means the game had
+  no new frame), frames handed to the encoder, and SteamVR's own frame timing
+  (`IVRServerDriverHost::GetFrameTimings`, 64 frames four times a second). The game's GPU time
+  is its pre- and post-submit GPU time, its latency the time from `WaitGetPoses` to its frame
+  being ready. SteamVR's dropped and mispresented counts are not used: with the driver's
+  virtual vsync they exceeded the frames presented while the game delivered every frame.
+- **Encoder**: the video thread's own timings, every second.
+- **Network and headset**: the headset sends its cumulative video counters every second
+  (`HeadsetMessage::VideoStats`); the session turns them into rates. Each `FrameDisplayed`
+  splits present-to-photons into stages. The network's share is measured from the moment the
+  sender starts putting the frame on the network (`HeadsetLink::note_sent`) to its arrival.
+  Subtracting the encoder's average time from the first stage instead gave nonsense: a frame's
+  `present_ns` is the vsync it is presented *for*, up to a frame after the present itself.
+
 ## Audio
 
 Both directions share the headset socket (`openlink_protocol::audio`): game audio stereo

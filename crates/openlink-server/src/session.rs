@@ -8,12 +8,14 @@
 //!   the headset.
 
 use crate::config::{ConnectionMode, Settings};
+use crate::stats::{self, HeadsetRates, LatencyStats, Stats};
 use openlink_protocol::{
     self as proto,
     audio::{self, JitterBuffer},
     clock::{ClockSample, ClockSync},
     time::monotonic_ns,
-    Batteries, Codec, FromDriver, HeadsetInfo, HeadsetMessage, ServerMessage, StreamConfig, ToDriver,
+    Batteries, Codec, FromDriver, HeadsetInfo, HeadsetMessage, HeadsetVideoStats, ServerMessage, StreamConfig,
+    ToDriver,
 };
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -47,6 +49,19 @@ pub struct Status {
     pub audio: AudioStatus,
     /// USB cable mode's state (adb, tunnel); `None` in Wi-Fi mode.
     pub usb: Option<String>,
+    /// How a headset on the cable is connected, while one is.
+    pub usb_link: Option<UsbLink>,
+    /// Figures for the statistics window.
+    pub stats: Arc<Mutex<Stats>>,
+}
+
+/// The two ways a headset streams over its USB cable (see `usb.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbLink {
+    /// Horizon OS's USB network link (NCM), no developer mode needed.
+    NetworkLink,
+    /// `adb reverse` tunnel, developer mode.
+    Adb,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -129,6 +144,10 @@ struct Shared {
     audio_levels: Arc<AudioLevels>,
     /// The headset needs an IDR: it just connected, or reported lost video.
     idr_requested: AtomicBool,
+    /// When recent frames started going out on the network (present time, send start, both
+    /// PC clock), so the headset's report of a frame splits its latency into the PC's share
+    /// and the network's.
+    sent: Mutex<std::collections::VecDeque<(i64, i64)>>,
     stop: AtomicBool,
 }
 
@@ -146,6 +165,17 @@ impl HeadsetLink {
 
     pub fn send(&self, datagram: &[u8], to: SocketAddr) -> std::io::Result<()> {
         self.sock.send_to(datagram, to).map(|_| ())
+    }
+
+    /// Notes that the frame presented at `present_ns` started going out at `send_ns`.
+    pub fn note_sent(&self, present_ns: i64, send_ns: i64) {
+        let mut sent = self.shared.sent.lock().unwrap();
+        // A quarter of a second of frames at the highest refresh rate: frames are reported
+        // within a few dozen milliseconds of being sent.
+        if sent.len() >= 64 {
+            sent.pop_front();
+        }
+        sent.push_back((present_ns, send_ns));
     }
 
     /// Whether an IDR was requested since the last call.
@@ -200,6 +230,7 @@ impl Session {
             stream: Mutex::new(None),
             mic: Mutex::new(JitterBuffer::new(audio::MIC_CHANNELS, MIC_MARGIN_MS)),
             idr_requested: AtomicBool::new(false),
+            sent: Mutex::new(std::collections::VecDeque::new()),
             stop: AtomicBool::new(false),
         });
 
@@ -399,12 +430,20 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
     let mut last_ping = Instant::now();
     let mut rate_window = (Instant::now(), 0u32);
     let mut latency = LatencyMeter::default();
+    let stats = shared.status.lock().unwrap().stats.clone();
+    // This second's present-to-photon stages, IDR requests and pictures shown, for the
+    // statistics window.
+    let mut second = SecondStats::default();
     let mut invalid_hmd = 0u32;
     // Controller samples, with angular velocity flagged valid, peak |w| and |v| (diagnostics).
     let mut ctrl_stats = (0u32, 0u32, 0f32, 0f32);
 
     while !shared.stop.load(Ordering::Acquire) {
         let current = *shared.headset_addr.lock().unwrap();
+
+        if current.is_some() && second.since.elapsed() >= Duration::from_secs(1) {
+            second.publish(&mut stats.lock().unwrap());
+        }
 
         if let Some(addr) = current {
             if last_rx.elapsed() > HEADSET_TIMEOUT {
@@ -584,6 +623,16 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
                     decoded_ns - queued_ns,
                     display_ns - decoded_ns,
                 ];
+                second.displayed += 1;
+                // When it started going out, to tell the PC's share of the first stage from
+                // the network's.
+                let sent = shared.sent.lock().unwrap().iter().find(|s| s.0 == present_ns).map(|s| s.1);
+                if (0..1_000_000_000).contains(&stages.iter().sum::<i64>()) {
+                    second.stages.push(stages);
+                    if let Some(send_ns) = sent {
+                        second.split.push((send_ns - present_ns, received_pc - send_ns));
+                    }
+                }
                 if let Some(seconds) = latency.push(stages) {
                     to_driver(&driver_sock, &ToDriver::PhotonLatency { seconds });
                     if let Some(h) = shared.status.lock().unwrap().headset.as_mut() {
@@ -599,14 +648,95 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
             }
             HeadsetMessage::VideoLoss { frame } => {
                 log::debug!("headset lost video at frame {frame}");
+                second.idr_requests += 1;
                 shared.idr_requested.store(true, Ordering::Release);
             }
+            HeadsetMessage::VideoStats(v) => headset_video_stats(&mut stats.lock().unwrap(), v),
             HeadsetMessage::Disconnect => {
                 log::info!("headset {from} disconnected");
                 disconnect(shared, &driver_sock, &mut clock);
             }
         }
     }
+}
+
+/// What the session measures over a second for the statistics window.
+struct SecondStats {
+    since: Instant,
+    /// Per displayed frame, as in [`LatencyMeter`].
+    stages: Vec<[i64; 4]>,
+    /// Per displayed frame whose send time is known: present to send start (convert, encode
+    /// and waiting for the sender) and send start to complete on the headset (the network).
+    split: Vec<(i64, i64)>,
+    displayed: u32,
+    idr_requests: u32,
+}
+
+impl Default for SecondStats {
+    fn default() -> Self {
+        Self { since: Instant::now(), stages: Vec::new(), split: Vec::new(), displayed: 0, idr_requests: 0 }
+    }
+}
+
+impl SecondStats {
+    /// Hands the second's figures to the statistics and starts the next.
+    fn publish(&mut self, stats: &mut Stats) {
+        let secs = self.since.elapsed().as_secs_f32();
+        let ms = |f: &dyn Fn(&[i64; 4]) -> i64| {
+            let mut v: Vec<f32> = self.stages.iter().map(|s| f(s) as f32 * 1e-6).collect();
+            stats::median_p95(&mut v).unwrap_or_default()
+        };
+        if !self.stages.is_empty() {
+            let (total_ms, total_p95_ms) = ms(&|s| s.iter().sum());
+            let first_ms = ms(&|s| s[0]).0;
+            let split_ms = |f: fn(&(i64, i64)) -> i64| {
+                let mut v: Vec<f32> = self.split.iter().map(|s| f(s) as f32 * 1e-6).collect();
+                stats::median_p95(&mut v).map(|m| m.0)
+            };
+            // Without send times (none matched), the first stage stays whole as "PC".
+            let (pc_ms, network_ms) = match (split_ms(|s| s.0), split_ms(|s| s.1)) {
+                (Some(pc), Some(net)) => (pc, net),
+                _ => (first_ms, 0.0),
+            };
+            stats.latency = Some(LatencyStats {
+                frames: self.stages.len(),
+                total_ms,
+                total_p95_ms,
+                pc_ms,
+                network_ms,
+                decoder_wait_ms: ms(&|s| s[1]).0,
+                decode_ms: ms(&|s| s[2]).0,
+                display_ms: ms(&|s| s[3]).0,
+            });
+        } else if self.since.elapsed().as_secs() >= 1 {
+            stats.latency = None;
+        }
+        let h = stats.headset.get_or_insert_with(HeadsetRates::default);
+        h.displayed_per_s = self.displayed as f32 / secs;
+        h.idr_requests_per_s = self.idr_requests as f32 / secs;
+        stats.record();
+        *self = Self::default();
+    }
+}
+
+/// Turns the headset's running video counters into rates over the time since its last report.
+fn headset_video_stats(stats: &mut Stats, v: HeadsetVideoStats) {
+    let h = stats.headset.get_or_insert_with(HeadsetRates::default);
+    let now = Instant::now();
+    if let Some(at) = h.at {
+        let secs = (now - at).as_secs_f32().max(0.1);
+        let last = h.last;
+        // A restarted headset app counts from 0 again: nothing to compare with.
+        if v.frames >= last.frames {
+            let rate = |a: u64, b: u64| a.saturating_sub(b) as f32 / secs;
+            h.received_per_s = rate(v.frames, last.frames);
+            h.lost_per_s = rate(v.lost_frames, last.lost_frames);
+            h.dropped_per_s = rate(v.dropped_frames, last.dropped_frames);
+            h.overflow_per_s = rate(v.decoder_overflows, last.decoder_overflows);
+        }
+    }
+    h.last = v;
+    h.at = Some(now);
 }
 
 /// Smooths per-frame present-to-photon latencies (median over a window) and decides when
@@ -666,7 +796,11 @@ fn disconnect(shared: &Shared, driver_sock: &UdpSocket, clock: &mut ClockSync) {
     *shared.headset_info.lock().unwrap() = None;
     *shared.stream.lock().unwrap() = None;
     shared.mic.lock().unwrap().reset();
-    shared.status.lock().unwrap().headset = None;
+    {
+        let mut status = shared.status.lock().unwrap();
+        status.headset = None;
+        status.stats.lock().unwrap().headset_gone();
+    }
     *clock = ClockSync::default();
     to_driver(driver_sock, &ToDriver::HeadsetDisconnected);
 }
@@ -716,6 +850,10 @@ fn driver_loop(shared: &Shared, sock: UdpSocket, headset_sock: UdpSocket) {
                         log::error!("could not save settings: {e}");
                     }
                 }
+            }
+            Ok(FromDriver::Stats(s)) => {
+                let stats = shared.status.lock().unwrap().stats.clone();
+                stats.lock().unwrap().driver = Some((Instant::now(), s));
             }
             Ok(FromDriver::Haptics(h)) => {
                 if let Some(addr) = *shared.headset_addr.lock().unwrap() {

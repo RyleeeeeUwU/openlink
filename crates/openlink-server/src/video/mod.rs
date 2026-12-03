@@ -119,6 +119,7 @@ fn spawn_sender(sink: Option<Arc<HeadsetLink>>) -> std::sync::mpsc::SyncSender<(
             let mut packetizer = video::Packetizer::default();
             for (info, bitstream) in rx {
                 let Some((sink, addr)) = sink.as_deref().and_then(|s| Some((s, s.headset()?))) else { continue };
+                sink.note_sent(info.present_ns, proto::time::monotonic_ns());
                 let start = Instant::now();
                 let mut sent = 0usize;
                 packetizer.packetize(&info, &bitstream, |d| {
@@ -548,9 +549,55 @@ struct Stats {
     frames: u32,
     skipped: u32,
     bytes: u64,
+    max_bytes: usize,
+    idrs: u32,
     convert: Duration,
+    max_convert: Duration,
     encode: Duration,
+    max_encode: Duration,
     send_errors: u32,
+}
+
+impl Stats {
+    fn add(&mut self, meta: &FrameMeta, bytes: usize, idr: bool, encode: Duration, send_error: bool) {
+        self.since.get_or_insert(meta.t0);
+        let convert = meta.t1 - meta.t0;
+        self.frames += 1;
+        self.bytes += bytes as u64;
+        self.max_bytes = self.max_bytes.max(bytes);
+        self.idrs += idr as u32;
+        self.convert += convert;
+        self.max_convert = self.max_convert.max(convert);
+        self.encode += encode;
+        self.max_encode = self.max_encode.max(encode);
+        self.send_errors += send_error as u32;
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.since.map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
+    /// The figures the statistics window shows.
+    fn summary(&self, target_mbps: u32) -> crate::stats::EncoderStats {
+        let secs = self.elapsed().as_secs_f64().max(1e-3);
+        let n = self.frames.max(1) as f64;
+        let ms = |d: Duration| (d.as_secs_f64() * 1e3) as f32;
+        crate::stats::EncoderStats {
+            at: Instant::now(),
+            fps: (self.frames as f64 / secs) as f32,
+            mbps: (self.bytes as f64 * 8.0 / secs / 1e6) as f32,
+            target_mbps: target_mbps as f32,
+            kb_per_frame: (self.bytes as f64 / n / 1e3) as f32,
+            max_kb: self.max_bytes as f32 / 1e3,
+            idrs: self.idrs,
+            convert_ms: (ms(self.convert) as f64 / n) as f32,
+            convert_max_ms: ms(self.max_convert),
+            encode_ms: (ms(self.encode) as f64 / n) as f32,
+            encode_max_ms: ms(self.max_encode),
+            skipped: self.skipped,
+            send_errors: self.send_errors,
+        }
+    }
 }
 
 struct Connection<'a> {
@@ -564,7 +611,10 @@ struct Connection<'a> {
     stats_frames_total: u64,
     /// Frames for the sender thread, which paces them onto the network.
     sender: std::sync::mpsc::SyncSender<(video::FrameInfo, Vec<u8>)>,
+    /// Logged every 5 s.
     stats: Stats,
+    /// For the statistics window, every second.
+    window_stats: Stats,
     failed: bool,
     eye_layout: Option<String>,
     /// vrserver's process id, from the driver's hello.
@@ -602,6 +652,7 @@ impl<'a> Connection<'a> {
             dump,
             sender: spawn_sender(shared.sink.clone()),
             stats: Stats::default(),
+            window_stats: Stats::default(),
             failed: false,
             eye_layout: None,
             driver_pid: 0,
@@ -648,6 +699,7 @@ impl<'a> Connection<'a> {
                     Ok(DriverVideoMsg::Frame { frame_id, eyes, overlay, hmd_pose, present_ns }) => {
                         if let Some(old) = newest.replace(Frame { id: frame_id, eyes, overlay, hmd_pose, present_ns }) {
                             self.stats.skipped += 1;
+                            self.window_stats.skipped += 1;
                             release(old.id);
                         }
                     }
@@ -769,7 +821,15 @@ impl<'a> Connection<'a> {
             self.pipeline.take().unwrap().destroy(ctx);
         }
         if self.pipeline.is_none() {
-            self.pipeline = Some(Pipeline::new(ctx, target)?);
+            let p = Pipeline::new(ctx, target)?;
+            let stats = self.shared.status.lock().unwrap().stats.clone();
+            stats.lock().unwrap().gpu = Some(crate::stats::GpuInfo {
+                name: ctx.name.clone(),
+                width: p.encoder.layout.coded_width,
+                height: p.encoder.layout.coded_height,
+                quantization_map: ctx.quantization_map,
+            });
+            self.pipeline = Some(p);
         }
         let p = self.pipeline.as_mut().unwrap();
 
@@ -824,7 +884,7 @@ impl<'a> Connection<'a> {
                 if let Some(bitstream) = &kept {
                     self.dump_frame(&meta, bitstream, done.idr);
                 }
-                self.count_frame(&meta, bytes, done.encode, done.send_error);
+                self.count_frame(&meta, bytes, done.idr, done.encode, done.send_error);
             }
             return Ok(());
         }
@@ -839,7 +899,7 @@ impl<'a> Connection<'a> {
             // A failure: the sender is still busy with the previous frame.
             send_error = self.sender.try_send((info, bitstream)).is_err();
         }
-        self.count_frame(&meta, bytes, t2 - t1, send_error);
+        self.count_frame(&meta, bytes, idr, t2 - t1, send_error);
         Ok(())
     }
 
@@ -863,16 +923,19 @@ impl<'a> Connection<'a> {
         }
     }
 
-    /// Statistics, logged every 5 s.
-    fn count_frame(&mut self, meta: &FrameMeta, bytes: usize, encode: Duration, send_error: bool) {
-        let s = &mut self.stats;
-        let since = *s.since.get_or_insert(meta.t0);
-        s.frames += 1;
-        s.bytes += bytes as u64;
-        s.convert += meta.t1 - meta.t0;
-        s.encode += encode;
-        s.send_errors += send_error as u32;
-        let elapsed = since.elapsed();
+    /// Statistics: logged every 5 s, and handed to the statistics window every second.
+    fn count_frame(&mut self, meta: &FrameMeta, bytes: usize, idr: bool, encode: Duration, send_error: bool) {
+        self.stats.add(meta, bytes, idr, encode, send_error);
+        self.window_stats.add(meta, bytes, idr, encode, send_error);
+        if self.window_stats.elapsed() >= Duration::from_secs(1) {
+            let target = self.shared.settings.lock().unwrap().bitrate_mbps;
+            let summary = self.window_stats.summary(target);
+            let stats = self.shared.status.lock().unwrap().stats.clone();
+            stats.lock().unwrap().encoder = Some(summary);
+            self.window_stats = Stats::default();
+        }
+        let s = &self.stats;
+        let elapsed = s.elapsed();
         if elapsed >= Duration::from_secs(5) {
             let n = s.frames.max(1);
             if let Some(p) = &mut self.pipeline {
@@ -889,7 +952,7 @@ impl<'a> Connection<'a> {
                 s.skipped,
                 s.send_errors
             );
-            *s = Stats::default();
+            self.stats = Stats::default();
         }
     }
 

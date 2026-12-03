@@ -48,14 +48,14 @@ headset-side rows only differ where the PC side does.
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
 | High performance | 🟡 Full-resolution 90 fps on an RX 6800; no error correction or adaptive bitrate | 🟡 Full-resolution 90 fps on RX 6000+; no error correction or adaptive bitrate |
 | Guided GUI setup | 📋 Planned | 📋 Planned |
-| Better GUI | 🟡 Status and settings work; layout needs rework | 🟡 Status and settings work; layout needs rework |
+| Better GUI | 🟡 Compact status, settings and a statistics window; settings layout still needs work | 🟡 Compact status, settings and a statistics window; settings layout still needs work |
 | Quest GUI | 📋 Planned | 📋 Planned |
 | AMD GPU support | ✅ Done (RX 6800) | ✅ Done (RADV, RX 6000+) |
 | NVIDIA GPU support | ✅ Done (RTX 4060 Laptop) | ❌ Currently not functional |
 | Battery status in SteamVR | ✅ Done | ✅ Done |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
 | Refresh rate picked live in SteamVR or the desktop app | ✅ Done | ✅ Done |
-| Statistics screen | 📋 Planned | 📋 Planned |
+| Statistics screen | ✅ Done (tested with a Quest 3 over the USB network link) | ✅ Done (not yet run on Linux) |
 
 What the rows mean:
 
@@ -78,9 +78,10 @@ What the rows mean:
   forward error correction and adaptive bitrate, so a link that drops packets shows glitches.
 - **Guided GUI setup:** install the driver from the desktop app instead of
   `scripts/install-driver.sh` (`.ps1` on Windows), and walk through pairing the headset.
-- **Better GUI:** the `openlink` window shows driver, headset, clock-sync and tracking status,
-  holds the video, audio and connection settings and has level meters for the headset's audio,
-  but needs a clearer layout.
+- **Better GUI:** the `openlink` window shows the driver, the headset and how it is connected,
+  its battery, the stream and its latency, holds the video, audio and connection settings and
+  has level meters for the headset's audio. Details moved to the statistics window; the settings
+  still need a clearer layout.
 - **Quest GUI:** the app connects on its own (LAN discovery) but shows nothing in the headset
   before the stream starts: no status, pairing or settings screen.
 - **GPU support:** any GPU whose driver has Vulkan Video H.265 encode should work. AMD is
@@ -106,7 +107,16 @@ What the rows mean:
   at once; the two settings follow each other. A rate forced on the headset
   (`debug.oculus.refreshRate`, set by tools such as Singularity) overrides every app's request,
   so the headset stays at it until it is set back to 0 and OpenLink restarted.
-- **Statistics screen:** latency, bitrate, frame loss and encode/decode times in the desktop app.
+- **Statistics screen:** the "Statistics" button opens a window that follows a frame through
+  every stage, so a problem can be pinned on one: present-to-photon latency split into the
+  PC (convert and encode), the network, the headset's decoder queue, decoding and display; the
+  game's GPU time, frame interval and latency from SteamVR's frame timing, and new versus
+  repeated frames; the encoder's GPU, bitrate against the setting, frame sizes, keyframes and
+  convert/encode times; frames lost on the network, dropped waiting for a keyframe or by an
+  overloaded decoder; the connection (Wi-Fi, or USB as network link or ADB), clock sync,
+  tracking and the headset's battery. A summary at the top names what does not keep up, graphs
+  show the last two minutes, and the app's log is there too (on Windows the app no longer opens
+  a terminal; started from one, it still logs to it).
 
 Known issue (Linux Only): SteamVR's own scene (the SteamVR void, or the dashboard open over a game) jitters
 with head motion, while games are smooth.

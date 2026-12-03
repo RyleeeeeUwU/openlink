@@ -17,7 +17,7 @@
 //! "USB cable".
 
 use crate::config::{ConnectionMode, Settings};
-use crate::session::Status;
+use crate::session::{Status, UsbLink};
 use openlink_protocol::{net, usb, SERVER_PORT};
 use std::io;
 use std::collections::HashMap;
@@ -86,6 +86,10 @@ fn set_status(status: &Mutex<Status>, text: Option<String>) {
     }
 }
 
+fn set_link(status: &Mutex<Status>, link: Option<UsbLink>) {
+    status.lock().unwrap().usb_link = link;
+}
+
 fn run(status: &Mutex<Status>, settings: &Mutex<Settings>, stop: &AtomicBool) {
     let mut listener: Option<TcpListener> = None;
     let mut tunnel: Option<Tunnel> = None;
@@ -105,6 +109,7 @@ fn run(status: &Mutex<Status>, settings: &Mutex<Settings>, stop: &AtomicBool) {
                 r.close();
             }
             set_status(status, None);
+            set_link(status, None);
             last_adb = None;
             std::thread::sleep(POLL * 2);
             continue;
@@ -133,6 +138,16 @@ fn run(status: &Mutex<Status>, settings: &Mutex<Settings>, stop: &AtomicBool) {
             tunnel.take().unwrap().close();
         }
 
+        set_link(
+            status,
+            if ncm_peer.is_some() {
+                Some(UsbLink::NetworkLink)
+            } else if tunnel.is_some() {
+                Some(UsbLink::Adb)
+            } else {
+                None
+            },
+        );
         if let Some(peer) = ncm_peer {
             set_status(status, Some(format!("headset connected over the USB network link ({})", peer.ip())));
         } else if tunnel.is_none() && last_adb.is_none_or(|t| t.elapsed() >= ADB_PERIOD) {

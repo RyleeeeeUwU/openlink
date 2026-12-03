@@ -29,7 +29,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: [u8; 4] = *b"OLNK";
 /// Bumped on any incompatible change to a message below.
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 
 /// [`HeadsetInfo::high_refresh_rates`] by model name, for the headset to probe before it has a
 /// `HeadsetInfo`.
@@ -499,7 +499,23 @@ pub enum HeadsetMessage {
     VsyncShift {
         shift_ns: i64,
     },
+    /// The headset's video counters since it connected, sent every second for the desktop
+    /// app's statistics (the server works out rates from consecutive reports).
+    VideoStats(HeadsetVideoStats),
     Disconnect,
+}
+
+/// Cumulative video counters of the headset's current session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadsetVideoStats {
+    /// Frames that arrived complete.
+    pub frames: u64,
+    /// Frames missing datagrams (lost on the network).
+    pub lost_frames: u64,
+    /// Complete frames thrown away while waiting for an IDR after a loss.
+    pub dropped_frames: u64,
+    /// Complete frames dropped because the decoder fell behind.
+    pub decoder_overflows: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -553,6 +569,51 @@ pub enum FromDriver {
     RefreshRate {
         hz: f32,
     },
+    /// What the driver sees of SteamVR, sent every second for the desktop app's statistics.
+    Stats(DriverStats),
+}
+
+/// SteamVR's side of the stream over the last second, as the driver sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct DriverStats {
+    /// Frames SteamVR's compositor presented per second.
+    pub presents_per_s: f32,
+    /// Presents per second whose streamed layer was a new picture from the game (or SteamVR),
+    /// and those that repeated the last one (the game missed the frame).
+    pub new_frames_per_s: f32,
+    pub repeated_frames_per_s: f32,
+    /// Frames handed to the encoder per second.
+    pub frames_to_encoder_per_s: f32,
+    /// Presents per second that found every texture still held by the encoder.
+    pub starved_per_s: f32,
+    /// Whether the driver holds the compositor until vsync (it would run unpaced otherwise).
+    pub pacing_compositor: bool,
+    /// The running application's throttling (frames skipped per frame), from SteamVR's
+    /// per-app video settings.
+    pub throttle: u32,
+    /// SteamVR's own frame timing, when it reports any (`IVRServerDriverHost::GetFrameTimings`).
+    pub game: Option<GameTiming>,
+}
+
+/// SteamVR's per-frame timing, averaged over the last second, and its frame counts there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct GameTiming {
+    /// The game's GPU time per frame.
+    pub game_gpu_ms: f32,
+    /// Time between the game's frames (its CPU frame time when it is the bottleneck).
+    pub game_frame_interval_ms: f32,
+    /// From the game asking for poses to its frame being ready: what the game adds to latency.
+    pub game_latency_ms: f32,
+    /// SteamVR's compositor, per frame.
+    pub compositor_gpu_ms: f32,
+    pub compositor_cpu_ms: f32,
+    /// Frames SteamVR timed, and of those the ones it reprojected. Its dropped and mispresented
+    /// counts are left out: with the driver's virtual vsync they exceed the frames presented
+    /// even while the game delivers every frame (4326 dropped of 2561 presents in 30 s of Beat
+    /// Saber at 90 Hz, every frame new), so the driver's own count of repeated pictures
+    /// ([`DriverStats::repeated_frames_per_s`]) is the one to trust.
+    pub frames: u32,
+    pub reprojected: u32,
 }
 
 // ------------------------------------------------------------------------------------------------

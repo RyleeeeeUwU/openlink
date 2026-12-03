@@ -378,6 +378,47 @@ pub struct DriverDirectMode_FrameTiming {
     pub m_nReprojectionFlags: u32,
 }
 
+/// `vr::Compositor_FrameTiming`: SteamVR's timing of one compositor frame, as its frame timing
+/// graph shows it. The `*Ms` fields from `m_flWaitGetPosesCalledMs` on are relative to the
+/// frame's `m_flSystemTimeInSeconds`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Compositor_FrameTiming {
+    /// Set to the size of this struct before asking.
+    pub m_nSize: u32,
+    pub m_nFrameIndex: u32,
+    pub m_nNumFramePresents: u32,
+    pub m_nNumMisPresented: u32,
+    pub m_nNumDroppedFrames: u32,
+    pub m_nReprojectionFlags: u32,
+    pub m_flSystemTimeInSeconds: f64,
+    pub m_flPreSubmitGpuMs: f32,
+    pub m_flPostSubmitGpuMs: f32,
+    pub m_flTotalRenderGpuMs: f32,
+    pub m_flCompositorRenderGpuMs: f32,
+    pub m_flCompositorRenderCpuMs: f32,
+    pub m_flCompositorIdleCpuMs: f32,
+    pub m_flClientFrameIntervalMs: f32,
+    pub m_flPresentCallCpuMs: f32,
+    pub m_flWaitForPresentCpuMs: f32,
+    pub m_flSubmitFrameMs: f32,
+    pub m_flWaitGetPosesCalledMs: f32,
+    pub m_flNewPosesReadyMs: f32,
+    pub m_flNewFrameReadyMs: f32,
+    pub m_flCompositorUpdateStartMs: f32,
+    pub m_flCompositorUpdateEndMs: f32,
+    pub m_flCompositorRenderStartMs: f32,
+    pub m_HmdPose: TrackedDevicePose_t,
+    pub m_nNumVSyncsReadyForUse: u32,
+    pub m_nNumVSyncsToFirstView: u32,
+}
+
+/// `Compositor_FrameTiming::m_nReprojectionFlags`: why and how a frame was reprojected.
+pub const VRCompositor_ReprojectionReason_Cpu: u32 = 0x01;
+pub const VRCompositor_ReprojectionReason_Gpu: u32 = 0x02;
+pub const VRCompositor_ReprojectionAsync: u32 = 0x04;
+pub const VRCompositor_ReprojectionMotion: u32 = 0x08;
+
 // ------------------------------------------------------------------------------------------------
 // Interfaces implemented by SteamVR (we call these)
 // ------------------------------------------------------------------------------------------------
@@ -430,7 +471,10 @@ pub struct IVRServerDriverHost_Vtbl {
         arguments: *const c_char,
         working_dir: *const c_char,
     ),
-    pub GetFrameTimings: *const c_void,
+    /// `(Compositor_FrameTiming *pTiming, uint32_t nFrames)`: the last `nFrames` frames,
+    /// oldest first.
+    pub GetFrameTimings:
+        unsafe extern "C" fn(this: *mut Iface<Self>, timing: *mut Compositor_FrameTiming, frames: u32) -> bool,
     pub SetDisplayEyeToHead: *const c_void,
     pub SetDisplayProjectionRaw: unsafe extern "C" fn(
         this: *mut Iface<Self>,
@@ -697,6 +741,13 @@ mod layout {
         assert_eq!(offset_of!(DmabufAttributes_t, plane), 52);
         assert_eq!(size_of::<Throttling_t>(), 8);
         assert_eq!(size_of::<DriverDirectMode_FrameTiming>(), 20);
+        // Not printed from the header: worked out from openvr.h's field list (naturally
+        // aligned on both systems, like DriverPose_t). SteamVR checks m_nSize, and the driver
+        // falls back to the size without the last two fields (176) if it refuses this one.
+        assert_eq!(offset_of!(Compositor_FrameTiming, m_flSystemTimeInSeconds), 24);
+        assert_eq!(offset_of!(Compositor_FrameTiming, m_HmdPose), 96);
+        assert_eq!(size_of::<TrackedDevicePose_t>(), 80);
+        assert_eq!(size_of::<Compositor_FrameTiming>(), 184);
         #[cfg(target_os = "linux")]
         assert_eq!(size_of::<VREvent_t>(), 64); // 60 bytes + our align(8) padding; we pass 60.
     }

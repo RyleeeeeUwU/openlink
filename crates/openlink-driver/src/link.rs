@@ -67,11 +67,17 @@ fn run(socket: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool>) {
     let mut last_tracking: Option<Instant> = None;
     let mut presence: [Presence; 2] = Default::default();
     let mut last_heartbeat = Instant::now() - HEARTBEAT_EVERY;
+    #[cfg(any(target_os = "linux", windows))]
+    let mut stats = crate::stats::Sampler::default();
 
     while !stop.load(Ordering::Acquire) {
         if last_heartbeat.elapsed() >= HEARTBEAT_EVERY {
             let _ = socket.send_to(&proto::encode(&FromDriver::Heartbeat), server);
             last_heartbeat = Instant::now();
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(s) = stats.poll() {
+            let _ = socket.send_to(&proto::encode(&FromDriver::Stats(s)), server);
         }
 
         match socket.recv_from(&mut buf) {

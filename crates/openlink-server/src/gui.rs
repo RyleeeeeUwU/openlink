@@ -1,7 +1,8 @@
 //! The desktop window.
 
 use crate::config::{CodecPreference, ConnectionMode, Settings};
-use crate::session::Status;
+use crate::session::{Status, UsbLink};
+use crate::stats_window::StatsWindow;
 use eframe::egui;
 use openlink_protocol::Codec;
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,7 @@ pub fn run(status: Arc<Mutex<Status>>, settings: Arc<Mutex<Settings>>) -> eframe
                 draft,
                 save_error: None,
                 meters: Meters::default(),
+                stats_window: StatsWindow::default(),
                 #[cfg(windows)]
                 devices: AudioDevices::start(),
             }))
@@ -39,6 +41,7 @@ struct App {
     draft: Settings,
     save_error: Option<String>,
     meters: Meters,
+    stats_window: StatsWindow,
     #[cfg(windows)]
     devices: AudioDevices,
 }
@@ -184,78 +187,73 @@ impl Meters {
 }
 
 impl App {
-    fn status_ui(&self, ui: &mut egui::Ui) {
-        let st = self.status.lock().unwrap().clone();
-        ui.heading("Status");
+    fn status_ui(&mut self, ui: &mut egui::Ui, st: &Status) {
+        ui.horizontal(|ui| {
+            ui.heading("Status");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if self.stats_window.open { "Close statistics" } else { "Statistics" };
+                if ui
+                    .button(label)
+                    .on_hover_text("Latency, bitrate, encoder, game and network figures, graphs and the log")
+                    .clicked()
+                {
+                    self.stats_window.open = !self.stats_window.open;
+                }
+            });
+        });
         egui::Grid::new("status")
             .num_columns(2)
             .spacing([24.0, 6.0])
             .show(ui, |ui| {
                 ui.label("SteamVR driver");
-                dot(
-                    ui,
-                    st.driver_connected,
-                    if st.driver_connected {
-                        "connected"
-                    } else {
-                        "not running"
-                    },
-                );
+                dot(ui, st.driver_connected, if st.driver_connected { "connected" } else { "not running" });
                 ui.end_row();
 
                 ui.label("Headset");
                 match &st.headset {
-                    Some(h) if h.addr.ip().is_loopback() && st.usb.is_some() => {
-                        dot(ui, true, &format!("{} (USB cable)", h.info.model))
-                    }
-                    Some(h) => dot(ui, true, &format!("{} ({})", h.info.model, h.addr.ip())),
+                    Some(h) => dot(ui, true, &h.info.model),
                     None => dot(ui, false, "waiting for headset"),
                 }
                 ui.end_row();
 
-                if let Some(usb) = &st.usb {
-                    ui.label("USB");
-                    ui.label(usb);
+                // How it is connected; over the cable, which of its two ways (or what USB mode
+                // is waiting for).
+                let connection = match &st.headset {
+                    Some(h) if h.addr.ip().is_loopback() => Some(match st.usb_link {
+                        Some(UsbLink::NetworkLink) => "USB cable (USB network link)".to_string(),
+                        Some(UsbLink::Adb) => "USB cable (ADB, developer mode)".to_string(),
+                        None => "USB cable".to_string(),
+                    }),
+                    Some(h) => Some(format!("Wi-Fi ({})", h.addr.ip())),
+                    None => st.usb.clone(),
+                };
+                if let Some(c) = connection {
+                    ui.label("Connection");
+                    ui.label(c);
                     ui.end_row();
                 }
 
                 if let Some(h) = &st.headset {
-                    ui.label("Clock sync");
-                    ui.label(match (h.clock_offset_ns, h.min_rtt_ns) {
-                        (Some(_), Some(rtt)) => {
-                            format!("locked, min RTT {:.2} ms", rtt as f64 * 1e-6)
-                        }
-                        _ => "syncing…".into(),
-                    });
-                    ui.end_row();
-                    ui.label("Tracking");
-                    ui.label(format!(
-                        "{:.0} Hz, {:.1} ms old on arrival",
-                        h.tracking_hz, h.sample_age_ms
-                    ));
-                    ui.end_row();
-                    if let Some(b) = &h.battery {
+                    if let Some(b) = h.battery.and_then(|b| b.hmd) {
                         ui.label("Battery");
-                        ui.label(battery_text(b));
+                        ui.label(format!("{:.0}%{}", b.level * 100.0, if b.charging { " (charging)" } else { "" }));
                         ui.end_row();
                     }
-                    ui.label("Video");
-                    let (pw, ph) = h.info.panel_size();
-                    let (rw, rh) = h.info.render_size();
+                    ui.label("Stream");
+                    let (cw, ch) = h.stream.coded_eye_size();
                     ui.label(format!(
-                        "{}×{} per eye{} @ {} Hz (panel {pw}×{ph}, SteamVR 100% {rw}×{rh})",
+                        "{}×{} per eye{} @ {} Hz",
                         h.stream.eye_width,
                         h.stream.eye_height,
-                        match h.stream.foveation {
-                            Some(_) => {
-                                let (cw, ch) = h.stream.coded_eye_size();
-                                format!(", foveated to {cw}×{ch}")
-                            }
-                            None => " encoded".into(),
-                        },
+                        if h.stream.foveation.is_some() { format!(", foveated to {cw}×{ch}") } else { String::new() },
                         h.stream.refresh_rate,
                     ));
                     ui.end_row();
+                    if let Some(ms) = h.photon_latency_ms {
+                        ui.label("Latency");
+                        ui.label(format!("{ms:.1} ms present to photons"));
+                        ui.end_row();
+                    }
                     ui.label("Audio");
                     let a = &st.audio;
                     let text = match (a.speakers, a.microphone, cfg!(windows)) {
@@ -505,15 +503,18 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let status = self.status.lock().unwrap().clone();
         egui::CentralPanel::default().show(ui, |ui| {
-            self.status_ui(ui);
-            ui.separator();
-            self.settings_ui(ui);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                self.status_ui(ui, &status);
+                ui.separator();
+                self.settings_ui(ui);
+            });
         });
+        self.stats_window.show(&ctx, &status);
         // Status comes from other threads; poll at a gentle rate, or smoothly enough for the
         // audio meters while they can move.
-        let audio = self.status.lock().unwrap().audio.clone();
-        let fast = audio.speakers || audio.microphone;
+        let fast = status.audio.speakers || status.audio.microphone;
         ctx.request_repaint_after(Duration::from_millis(if fast { 33 } else { 250 }));
     }
 }
@@ -525,7 +526,7 @@ fn dot(ui: &mut egui::Ui, ok: bool, text: &str) {
         ui.visuals().weak_text_color()
     };
     ui.horizontal(|ui| {
-        ui.colored_label(color, "●");
+        crate::stats_window::marker(ui, crate::stats_window::Marker::Circle, color);
         ui.label(text);
     });
 }
@@ -562,17 +563,4 @@ fn codec_label(c: CodecPreference) -> &'static str {
         CodecPreference::Fixed(Codec::H265) => "HEVC (H.265)",
         CodecPreference::Fixed(Codec::H264) => "H.264",
     }
-}
-
-/// "headset 80% (charging), left 60%, right –".
-fn battery_text(b: &openlink_protocol::Batteries) -> String {
-    let one = |name: &str, s: &Option<openlink_protocol::BatteryState>| match s {
-        Some(s) => format!(
-            "{name} {:.0}%{}",
-            s.level * 100.0,
-            if s.charging { " (charging)" } else { "" }
-        ),
-        None => format!("{name} –"),
-    };
-    [one("headset", &b.hmd), one("left", &b.controllers[0]), one("right", &b.controllers[1])].join(", ")
 }
