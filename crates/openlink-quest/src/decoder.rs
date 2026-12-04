@@ -48,16 +48,19 @@ pub struct Output {
     pub collected: u32,
     /// Consecutive display frames with more than one picture waiting.
     behind_frames: u32,
+    /// The last shown picture's stamp (`FrameInfo::present_ns`) and display frames since.
+    last_shown_ns: i64,
+    frames_since_shown: u32,
 }
 
 /// Decoded pictures allowed to wait for display. One picture per display frame keeps motion
 /// smooth when decode times jitter; a longer backlog is latency, so the oldest are dropped.
 const MAX_BACKLOG: usize = 2;
-/// Display frames a standing backlog is tolerated before a picture is skipped. With SteamVR's
-/// vsync phase-locked to the display (pictures arrive ~4 ms early), a backlog means one
-/// picture came late: skipping to the newest straight away costs one short hitch, whereas
-/// waiting showed a repeat and then, frames later, a skip.
-const CATCH_UP_AFTER: u32 = 1;
+/// Display frames a standing backlog of pictures that are not late is tolerated before one is
+/// skipped (a late picture is skipped at once, see [`Output::next`]). A picture can arrive
+/// more than a frame ahead of its display frame when SteamVR hands a frame over early, so a
+/// short backlog is not by itself latency; one that stands this long is.
+const CATCH_UP_AFTER: u32 = 30;
 /// Frame numbers further apart than this belong to different server sessions.
 const RESTART_DISTANCE: i32 = 300;
 
@@ -67,11 +70,28 @@ unsafe impl Send for Output {}
 impl Output {
     /// The next decoded picture to show, if one is waiting: the oldest not yet shown, so each
     /// display frame gets a new picture, skipping ahead only when the backlog grows.
-    pub fn next(&mut self) -> Option<(Image, Picture)> {
+    /// `period_ns` is the display frame period, which SteamVR's vsync is locked to.
+    pub fn next(&mut self, period_ns: i64) -> Option<(Image, Picture)> {
         self.collect();
-        // A backlog absorbs decode jitter, but once one forms it never drains by itself (one
-        // picture in, one out per frame), adding a frame of latency per waiting picture. If
-        // pictures have been waiting for several frames in a row, skip one to catch up.
+        self.frames_since_shown = self.frames_since_shown.saturating_add(1);
+        // Each picture is stamped with the SteamVR vsync it was made for, so how many display
+        // frames after the last shown one it belongs on is known. A picture whose display frame
+        // has passed came late: with a newer one waiting, it is skipped now, so a late picture
+        // costs one repeated frame and the stream is back in step on the next. Showing it
+        // instead (oldest first) put every later picture a frame behind until the backlog was
+        // trimmed: in Beat Saber, 8-35 times per 5 s, each a repeat and then a skip.
+        if period_ns > 0 && self.last_shown_ns != 0 {
+            while self.pending.len() > 1 {
+                let steps = (self.pending[0].1.info.present_ns - self.last_shown_ns + period_ns / 2) / period_ns;
+                if steps >= i64::from(self.frames_since_shown) {
+                    break;
+                }
+                self.pending.pop_front();
+                self.trimmed += 1;
+            }
+        }
+        // A backlog that is not late still adds a frame of latency per waiting picture, and
+        // never drains by itself (one in, one out per frame); if it stands, skip one.
         if self.pending.len() > 1 {
             self.behind_frames += 1;
             if self.behind_frames > CATCH_UP_AFTER {
@@ -82,7 +102,12 @@ impl Output {
         } else {
             self.behind_frames = 0;
         }
-        self.pending.pop_front()
+        let next = self.pending.pop_front();
+        if let Some((_, p)) = &next {
+            self.last_shown_ns = p.info.present_ns;
+            self.frames_since_shown = 0;
+        }
+        next
     }
 
     /// Takes every picture the reader has. Called often (from the decoder thread, about every
