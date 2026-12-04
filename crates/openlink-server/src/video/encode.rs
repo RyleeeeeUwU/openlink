@@ -576,7 +576,15 @@ impl Encoder {
             unsafe { (vq.create_video_session_khr)(d.handle(), &session_info, std::ptr::null(), &mut session) }.result(),
             "vkCreateVideoSessionKHR",
         )?;
+        // Everything created from here on is destroyed again if a later step fails.
+        let mut undo = super::vk::Undo::new(ctx);
+        // SAFETY (every `undo` step): objects just created, never submitted.
+        undo.push(move |c| unsafe { (c.video_queue.destroy_video_session_khr)(c.device.handle(), session, std::ptr::null()) });
         let session_memory = bind_session_memory(ctx, session)?;
+        {
+            let memory = session_memory.clone();
+            undo.push(move |c| memory.into_iter().for_each(|m| unsafe { c.device.free_memory(m, None) }));
+        }
 
         // Parameter sets.
         let tb_max_log2 = if caps.h265.transform_block_sizes.contains(vk::VideoEncodeH265TransformBlockSizeFlagsKHR::TYPE_32) {
@@ -687,6 +695,9 @@ impl Encoder {
                 .result(),
             "vkCreateVideoSessionParametersKHR",
         )?;
+        undo.push(move |c| unsafe {
+            (c.video_queue.destroy_video_session_parameters_khr)(c.device.handle(), params, std::ptr::null())
+        });
         let headers = encoded_headers(ctx, params)?;
 
         // Images and buffers.
@@ -747,12 +758,22 @@ impl Encoder {
         // SAFETY: valid create infos throughout.
         let (src, src_memory, src_view, dpb, dpb_memory, dpb_views, bitstream, bitstream_memory, bitstream_ptr, query_pool) = unsafe {
             let src = check(d.create_image(&src_info, None), "vkCreateImage (encode src)")?;
+            undo.push(move |c| c.device.destroy_image(src, None));
             let src_memory = ctx.bind_image_memory(src, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            undo.push(move |c| c.device.free_memory(src_memory, None));
             let src_view = view(src, 0)?;
+            undo.push(move |c| c.device.destroy_image_view(src_view, None));
             let dpb = check(d.create_image(&dpb_info, None), "vkCreateImage (DPB)")?;
+            undo.push(move |c| c.device.destroy_image(dpb, None));
             let dpb_memory = ctx.bind_image_memory(dpb, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-            let dpb_views = [view(dpb, 0)?, view(dpb, 1)?];
+            undo.push(move |c| c.device.free_memory(dpb_memory, None));
+            let dpb_view0 = view(dpb, 0)?;
+            undo.push(move |c| c.device.destroy_image_view(dpb_view0, None));
+            let dpb_view1 = view(dpb, 1)?;
+            undo.push(move |c| c.device.destroy_image_view(dpb_view1, None));
+            let dpb_views = [dpb_view0, dpb_view1];
             let bitstream = check(d.create_buffer(&bs_info, None), "vkCreateBuffer (bitstream)")?;
+            undo.push(move |c| c.device.destroy_buffer(bitstream, None));
             let bitstream_memory = ctx
                 .bind_buffer_memory(
                     bitstream,
@@ -761,32 +782,50 @@ impl Encoder {
                 .or_else(|_| {
                     ctx.bind_buffer_memory(bitstream, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
                 })?;
+            // Freeing mapped memory unmaps it.
+            undo.push(move |c| c.device.free_memory(bitstream_memory, None));
             let bitstream_ptr = check(
                 d.map_memory(bitstream_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()),
                 "vkMapMemory",
             )? as *const u8;
             let query_pool = check(d.create_query_pool(&qp_info, None), "vkCreateQueryPool")?;
+            undo.push(move |c| c.device.destroy_query_pool(query_pool, None));
             (src, src_memory, src_view, dpb, dpb_memory, dpb_views, bitstream, bitstream_memory, bitstream_ptr, query_pool)
         };
         let spare_src = if PIPELINED {
             // SAFETY: as above.
             unsafe {
                 let image = check(d.create_image(&src_info, None), "vkCreateImage (encode src)")?;
+                undo.push(move |c| c.device.destroy_image(image, None));
                 let memory = ctx.bind_image_memory(image, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-                Some((image, memory, view(image, 0)?))
+                undo.push(move |c| c.device.free_memory(memory, None));
+                let image_view = view(image, 0)?;
+                undo.push(move |c| c.device.destroy_image_view(image_view, None));
+                Some((image, memory, image_view))
             }
         } else {
             None
         };
 
         let qp_map = match qp_plan {
-            Some((format, _, extent, deltas)) => Some(create_qp_map(ctx, &profile, format, extent, &deltas)?),
+            Some((format, _, extent, deltas)) => {
+                let m = create_qp_map(ctx, &profile, format, extent, &deltas)?;
+                let (image, memory, image_view) = (m.image, m.memory, m.view);
+                undo.push(move |c| unsafe {
+                    c.device.destroy_image_view(image_view, None);
+                    c.device.destroy_image(image, None);
+                    c.device.free_memory(memory, None);
+                });
+                Some(m)
+            }
             None => None,
         };
 
         let pool = ctx.command_pool(ctx.encode_family)?;
+        undo.push(move |c| unsafe { c.device.destroy_command_pool(pool, None) });
         let cmd = ctx.command_buffer(pool)?;
         let fence = ctx.fence()?;
+        undo.disarm();
 
         let modes = caps.encode.rate_control_modes;
         let rc_mode = [
@@ -870,7 +909,11 @@ impl Encoder {
             quirks,
         };
         if !quirks.reset_with_first_frame {
-            enc.reset(ctx)?;
+            if let Err(e) = enc.reset(ctx) {
+                ctx.wait_idle();
+                enc.destroy(ctx);
+                return Err(e);
+            }
         }
         Ok(enc)
     }
@@ -1381,6 +1424,8 @@ fn bind_session_memory(ctx: &Context, session: vk::VideoSessionKHR) -> Result<Ve
             "vkGetVideoSessionMemoryRequirementsKHR",
         )?;
         let mut memory = Vec::new();
+        // Frees what was allocated if a later allocation or the bind fails.
+        let mut undo = super::vk::Undo::new(ctx);
         let mut binds = Vec::new();
         for r in &reqs {
             let req = r.memory_requirements;
@@ -1393,6 +1438,7 @@ fn bind_session_memory(ctx: &Context, session: vk::VideoSessionKHR) -> Result<Ve
                 "vkAllocateMemory (session)",
             )?;
             memory.push(mem);
+            undo.push(move |c| c.device.free_memory(mem, None));
             binds.push(
                 vk::BindVideoSessionMemoryInfoKHR::default()
                     .memory_bind_index(r.memory_bind_index)
@@ -1405,6 +1451,7 @@ fn bind_session_memory(ctx: &Context, session: vk::VideoSessionKHR) -> Result<Ve
             (vq.bind_video_session_memory_khr)(d.handle(), session, binds.len() as u32, binds.as_ptr()).result(),
             "vkBindVideoSessionMemoryKHR",
         )?;
+        undo.disarm();
         Ok(memory)
     }
 }

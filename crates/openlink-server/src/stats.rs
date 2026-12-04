@@ -93,6 +93,10 @@ pub struct EncoderStats {
     /// Largest frame, and how many IDRs went out (each is several times a normal frame).
     pub max_kb: f32,
     pub idrs: u32,
+    /// Waiting for SteamVR (and the game under it) to finish rendering each frame, before it
+    /// can be converted (Windows; 0 on Linux, where the convert includes it): average and worst.
+    pub wait_ms: f32,
+    pub wait_max_ms: f32,
     /// Copy/convert of SteamVR's picture to the encoder's format, and the encode itself:
     /// average and worst frame.
     pub convert_ms: f32,

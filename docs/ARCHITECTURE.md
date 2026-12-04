@@ -170,6 +170,19 @@ its Vulkan queues (NVIDIA refuses it to a process that is not elevated:
 `ERROR_NOT_PERMITTED`, and the queues stay at normal priority) and raises its D3D11 device's GPU
 thread priority, which the copy runs on.
 
+**Waiting for SteamVR is not converting.** A frame reaches the server when SteamVR presents
+it, while the game may still be rendering it on the GPU. On Windows the server waits on the CPU
+for the driver's frame fence before copying, and the statistics show that wait apart from the
+convert: on a laptop RTX 4060 the convert took 1.7 ms (worst 3) while the wait averaged the
+game's 3.4 ms GPU time with 15–30 ms spikes. Those spikes were the GPU held at 32 W by the
+laptop's power mode, not the encoder.
+
+**Pipelines are rebuilt while a game runs, so they must not leak.** Every object a failed
+`Encoder::new`, `Converter::new` or `Pipeline::new` created is destroyed again (`vk::Undo`).
+Before, each failure left an encoder session behind, until NVIDIA refused new ones
+(`ERROR_TOO_MANY_OBJECTS`) and the video froze for good. A failed build is retried once a second,
+and its frame is released to SteamVR either way.
+
 **AMD's Windows Vulkan Video driver** (RX 6800, driver 32.0.21045) differs from RADV in ways
 the encoder works around, all gated on AMD under Windows (`encode::Quirks`):
 

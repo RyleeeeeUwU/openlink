@@ -16,7 +16,9 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, HMODULE, LUID};
+use windows::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, HMODULE, LUID, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
@@ -197,6 +199,26 @@ impl Bridge {
         }
         self.value.set(value);
         Ok(value)
+    }
+
+    /// Waits on the CPU, up to `timeout_ms`, until the driver's frame fence reaches `frame_id`:
+    /// SteamVR (and the game under it) finished rendering the frame. `false`: it timed out, or
+    /// there is no driver fence. Only for timing: the copy still waits for the fence on the GPU.
+    pub fn wait_driver_cpu(&self, frame_id: u64, timeout_ms: u32) -> Result<bool> {
+        let fence = self.driver_fence.borrow();
+        let Some(fence) = fence.as_ref() else { return Ok(false) };
+        // SAFETY: a live fence; an event we create, wait on and close.
+        unsafe {
+            if fence.GetCompletedValue() >= frame_id {
+                return Ok(true);
+            }
+            let event = CreateEventW(None, false, false, PCWSTR::null()).map_err(err("CreateEventW"))?;
+            let set = fence.SetEventOnCompletion(frame_id, event);
+            let done = set.is_ok() && WaitForSingleObject(event, timeout_ms) == WAIT_OBJECT_0;
+            let _ = CloseHandle(event);
+            set.map_err(err("ID3D11Fence::SetEventOnCompletion (driver fence)"))?;
+            Ok(done)
+        }
     }
 
     /// Waits on the CPU until our fence reaches `value` (when Vulkan cannot wait for it).

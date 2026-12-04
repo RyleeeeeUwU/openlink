@@ -235,6 +235,14 @@ impl Target {
 /// of the edge's already squeezed resolution.
 const EDGE_QP_OFFSET: f32 = 8.0;
 
+/// Windows: how long to wait on the CPU for SteamVR to finish a frame before converting it
+/// anyway (the GPU then waits for it, as it always does).
+#[cfg(windows)]
+const SOURCE_WAIT_MS: u32 = 100;
+
+/// How long to wait before building a pipeline again after it failed.
+const PIPELINE_RETRY: Duration = Duration::from_secs(1);
+
 /// GPU objects for one encode configuration.
 struct Pipeline {
     /// What was asked for, before fitting it to the encoder.
@@ -263,6 +271,8 @@ struct FrameMeta {
     present_ns: i64,
     hmd_pose: [[f32; 4]; 3],
     t0: Instant,
+    /// SteamVR's frame finished (Windows; `t0` elsewhere): `t0` to here is waiting for it.
+    ready: Instant,
     t1: Instant,
 }
 
@@ -373,26 +383,57 @@ impl Pipeline {
                 qp_offset: (target.foveation.is_some() && target.fov.is_some()).then_some(&qp_offset as _),
             },
         )?;
-        let converter = convert::Converter::new(
+        let converter = match convert::Converter::new(
             ctx,
             encoder.layout.coded_width,
             encoder.layout.coded_height,
             target.eye_width,
             target.eye_height,
             target.foveation,
-        )?;
-        let pool = ctx.command_pool(ctx.compute_family)?;
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                encoder.destroy(ctx);
+                return Err(e);
+            }
+        };
+        // The rest, destroyed again (with the converter and encoder) if any of it fails.
+        let rest = (|| -> Result<_> {
+            let mut undo = vk::Undo::new(ctx);
+            let pool = ctx.command_pool(ctx.compute_family)?;
+            // SAFETY (every `undo` step): objects just created, never submitted.
+            undo.push(move |c| unsafe { c.device.destroy_command_pool(pool, None) });
+            let cmd = ctx.command_buffer(pool)?;
+            let fence = ctx.fence()?;
+            undo.push(move |c| unsafe { c.device.destroy_fence(fence, None) });
+            let mut semaphore = || -> Result<avk::Semaphore> {
+                let s = ctx.semaphore()?;
+                undo.push(move |c| unsafe { c.device.destroy_semaphore(s, None) });
+                Ok(s)
+            };
+            let sems = [semaphore()?, semaphore()?, semaphore()?, semaphore()?, semaphore()?, semaphore()?];
+            undo.disarm();
+            Ok((pool, cmd, fence, sems))
+        })();
+        let (pool, cmd, fence, [converted, converted_spare, s0, s1, s2, s3]) = match rest {
+            Ok(r) => r,
+            Err(e) => {
+                converter.destroy(ctx);
+                encoder.destroy(ctx);
+                return Err(e);
+            }
+        };
         Ok(Self {
             requested,
             converter,
             encoder,
-            cmd: ctx.command_buffer(pool)?,
+            cmd,
             pool,
-            fence: ctx.fence()?,
-            converted: ctx.semaphore()?,
-            fence_sems: [ctx.semaphore()?, ctx.semaphore()?, ctx.semaphore()?, ctx.semaphore()?],
+            fence,
+            converted,
+            fence_sems: [s0, s1, s2, s3],
             fence_stats: (0, 0, 0),
-            converted_spare: ctx.semaphore()?,
+            converted_spare,
             finisher: None,
         })
     }
@@ -425,8 +466,13 @@ impl Pipeline {
         eyes: [&Imported; 2],
         bounds: [[f32; 4]; 2],
         overlay: Option<([&Imported; 2], [[f32; 4]; 2])>,
-    ) -> Result<()> {
+    ) -> Result<Instant> {
         let d = &ctx.device;
+        // When SteamVR's frame was finished: Windows waits for it here, on the CPU, so the
+        // statistics can tell a late frame (the game still rendering) from a slow convert.
+        // Linux: not known; the convert's time includes it.
+        #[cfg(not(windows))]
+        let ready = Instant::now();
         // Every distinct texture this frame reads.
         let mut unique: Vec<&Imported> = Vec::new();
         for img in eyes.iter().chain(overlay.iter().flat_map(|(o, _)| o.iter())) {
@@ -441,9 +487,13 @@ impl Pipeline {
         #[cfg(target_os = "linux")]
         self.wait_for_compositor(ctx, &unique, &mut waits);
         #[cfg(windows)]
-        {
+        let ready = {
             // Copy the driver's textures into the ones Vulkan imported, once the compositor's
             // rendering is done (the driver's frame fence); then wait for the copies.
+            if !ctx.d3d.wait_driver_cpu(frame_id, SOURCE_WAIT_MS)? && ctx.d3d.has_driver_fence() {
+                log::debug!("video: frame {frame_id} not finished by SteamVR within {SOURCE_WAIT_MS} ms");
+            }
+            let ready = Instant::now();
             let pairs: Vec<_> = unique.iter().map(|i| (&i.d3d.copy, &i.d3d.src)).collect();
             let fenced = ctx.d3d.has_driver_fence() as u32 * unique.len() as u32;
             self.fence_stats.1 += fenced;
@@ -456,7 +506,8 @@ impl Pipeline {
                 }
                 None => ctx.d3d.wait_cpu(value)?,
             }
-        }
+            ready
+        };
         #[cfg(not(windows))]
         let _ = frame_id;
 
@@ -522,7 +573,7 @@ impl Pipeline {
             check(d.queue_submit(ctx.compute_queue, &[submit], self.fence), "vkQueueSubmit (convert)")?;
             ctx.wait_fence(self.fence, "convert")?;
         }
-        Ok(())
+        Ok(ready)
     }
 
     /// Linux: makes `waits` wait for the compositor's rendering into the textures (implicit
@@ -564,6 +615,9 @@ struct Stats {
     bytes: u64,
     max_bytes: usize,
     idrs: u32,
+    /// Waiting for SteamVR to finish the frame.
+    wait: Duration,
+    max_wait: Duration,
     convert: Duration,
     max_convert: Duration,
     encode: Duration,
@@ -574,7 +628,10 @@ struct Stats {
 impl Stats {
     fn add(&mut self, meta: &FrameMeta, bytes: usize, idr: bool, encode: Duration, send_error: bool) {
         self.since.get_or_insert(meta.t0);
-        let convert = meta.t1 - meta.t0;
+        let wait = meta.ready.saturating_duration_since(meta.t0);
+        let convert = meta.t1.saturating_duration_since(meta.ready);
+        self.wait += wait;
+        self.max_wait = self.max_wait.max(wait);
         self.frames += 1;
         self.bytes += bytes as u64;
         self.max_bytes = self.max_bytes.max(bytes);
@@ -605,6 +662,8 @@ impl Stats {
             kb_per_frame: (self.bytes as f64 / n / 1e3) as f32,
             max_kb: self.max_bytes as f32 / 1e3,
             idrs: self.idrs,
+            wait_ms: (ms(self.wait) as f64 / n) as f32,
+            wait_max_ms: ms(self.max_wait),
             convert_ms: (ms(self.convert) as f64 / n) as f32,
             convert_max_ms: ms(self.max_convert),
             encode_ms: (ms(self.encode) as f64 / n) as f32,
@@ -633,6 +692,8 @@ struct Connection<'a> {
     /// The bitrate the encoder was last given.
     bitrate_bps: u64,
     failed: bool,
+    /// When to try building the pipeline again after it failed.
+    pipeline_retry: Option<Instant>,
     eye_layout: Option<String>,
     /// vrserver's process id, from the driver's hello.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -672,6 +733,7 @@ impl<'a> Connection<'a> {
             window_stats: Stats::default(),
             bitrate_bps: 0,
             failed: false,
+            pipeline_retry: None,
             eye_layout: None,
             driver_pid: 0,
             sync_fence: None,
@@ -795,6 +857,9 @@ impl<'a> Connection<'a> {
     fn process(&mut self, frame: &Frame, release: &dyn Fn(u64)) {
         let result = self.try_process(frame, release);
         if let Err(e) = result {
+            // Errors can come before the frame was released (building the pipeline): SteamVR
+            // would find every texture held from then on. Releasing twice is harmless.
+            release(frame.id);
             log::error!("video: frame {}: {e}", frame.id);
             if self.ctx.as_ref().is_some_and(Context::is_lost) {
                 log::error!("video: GPU hung or lost; encoding disabled until the driver reconnects");
@@ -839,7 +904,16 @@ impl<'a> Connection<'a> {
             self.pipeline.take().unwrap().destroy(ctx);
         }
         if self.pipeline.is_none() {
-            let p = Pipeline::new(ctx, target)?;
+            // A pipeline that could not be built is tried again once a second, not every frame:
+            // each attempt takes tens of milliseconds, which held SteamVR's textures throughout.
+            if self.pipeline_retry.is_some_and(|t| Instant::now() < t) {
+                release(frame.id);
+                return Ok(());
+            }
+            let p = Pipeline::new(ctx, target).inspect_err(|_| {
+                self.pipeline_retry = Some(Instant::now() + PIPELINE_RETRY);
+            })?;
+            self.pipeline_retry = None;
             let stats = self.shared.status.lock().unwrap().stats.clone();
             stats.lock().unwrap().gpu = Some(crate::stats::GpuInfo {
                 name: ctx.name.clone(),
@@ -861,13 +935,13 @@ impl<'a> Connection<'a> {
         });
         let converted = p.convert(ctx, frame.id, [left, right], [frame.eyes[0].bounds, frame.eyes[1].bounds], overlay);
         release(frame.id);
-        converted?;
+        let ready = converted?;
         let t1 = Instant::now();
         let sink = self.shared.sink.as_deref();
         if sink.is_some_and(HeadsetLink::take_idr_request) {
             p.encoder.request_idr();
         }
-        let meta = FrameMeta { present_ns: frame.present_ns, hmd_pose: frame.hmd_pose, t0, t1 };
+        let meta = FrameMeta { present_ns: frame.present_ns, hmd_pose: frame.hmd_pose, t0, ready, t1 };
         let info = |idr: bool| {
             sink.is_some_and(|s| s.headset().is_some()).then(|| video::FrameInfo {
                 idr,
@@ -964,11 +1038,14 @@ impl<'a> Connection<'a> {
                 log::info!("video: compositor write fences: {sig} already signalled, {pend} pending, {none} unavailable");
             }
             log::info!(
-                "video: {:.1} fps, {:.1} Mbit/s, {:.0} KB/frame, convert {:.2} ms, encode {:.2} ms, {} skipped, {} send errors",
+                "video: {:.1} fps, {:.1} Mbit/s, {:.0} KB/frame, waiting for SteamVR {:.2} ms (worst {:.2}), convert {:.2} ms (worst {:.2}), encode {:.2} ms, {} skipped, {} send errors",
                 s.frames as f64 / elapsed.as_secs_f64(),
                 s.bytes as f64 * 8.0 / elapsed.as_secs_f64() / 1e6,
                 s.bytes as f64 / n as f64 / 1e3,
+                s.wait.as_secs_f64() * 1e3 / n as f64,
+                s.max_wait.as_secs_f64() * 1e3,
                 s.convert.as_secs_f64() * 1e3 / n as f64,
+                s.max_convert.as_secs_f64() * 1e3,
                 s.encode.as_secs_f64() * 1e3 / n as f64,
                 s.skipped,
                 s.send_errors

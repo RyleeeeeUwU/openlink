@@ -599,6 +599,12 @@ fn encoder(ui: &mut egui::Ui, v: &View) {
         );
         row(
             ui,
+            "Waiting for SteamVR",
+            "From SteamVR handing over a frame to the game and SteamVR finishing rendering it on the GPU. Long waits mean the GPU is busy with the game, not that the encoder is slow.",
+            graded(e.wait_ms, budget * 0.3, budget * 0.6, format!("{:.2} ms, worst {:.2} ms", e.wait_ms, e.wait_max_ms)),
+        );
+        row(
+            ui,
             "Convert",
             "Copying SteamVR's picture into the encoder's format (and foveating it). Average and worst frame.",
             graded(e.convert_ms, budget * 0.3, budget * 0.6, format!("{:.2} ms, worst {:.2} ms", e.convert_ms, e.convert_max_ms)),

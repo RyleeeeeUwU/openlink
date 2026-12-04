@@ -352,7 +352,10 @@ impl Context {
         // SAFETY: valid allocation info; image unbound.
         unsafe {
             let mem = check(self.device.allocate_memory(&info, None), "vkAllocateMemory")?;
-            check(self.device.bind_image_memory(image, mem, 0), "vkBindImageMemory")?;
+            if let Err(e) = check(self.device.bind_image_memory(image, mem, 0), "vkBindImageMemory") {
+                self.device.free_memory(mem, None);
+                return Err(e);
+            }
             Ok(mem)
         }
     }
@@ -365,7 +368,10 @@ impl Context {
         // SAFETY: as above.
         unsafe {
             let mem = check(self.device.allocate_memory(&info, None), "vkAllocateMemory")?;
-            check(self.device.bind_buffer_memory(buffer, mem, 0), "vkBindBufferMemory")?;
+            if let Err(e) = check(self.device.bind_buffer_memory(buffer, mem, 0), "vkBindBufferMemory") {
+                self.device.free_memory(mem, None);
+                return Err(e);
+            }
             Ok(mem)
         }
     }
@@ -511,6 +517,41 @@ fn import_fence(
             // SAFETY: unused semaphore.
             unsafe { device.destroy_semaphore(sem, None) };
             Err(format!("cannot import the D3D11 copy fence: {e:?}"))
+        }
+    }
+}
+
+/// What a constructor has created so far, destroyed in reverse order if it returns early with
+/// an error. Pipelines are rebuilt while a game runs, so a failure (out of video memory, say)
+/// must not leak: leaked video sessions pile up until the driver refuses new ones for good.
+/// Nothing pushed here may have been submitted to the GPU.
+pub struct Undo<'a> {
+    ctx: &'a Context,
+    steps: Vec<UndoStep<'a>>,
+}
+
+type UndoStep<'a> = Box<dyn FnOnce(&Context) + 'a>;
+
+impl<'a> Undo<'a> {
+    pub fn new(ctx: &'a Context) -> Self {
+        Self { ctx, steps: Vec::new() }
+    }
+
+    /// `step` destroys something just created (it runs only if construction fails).
+    pub fn push(&mut self, step: impl FnOnce(&Context) + 'a) {
+        self.steps.push(Box::new(step));
+    }
+
+    /// Construction succeeded: keep everything.
+    pub fn disarm(mut self) {
+        self.steps.clear();
+    }
+}
+
+impl Drop for Undo<'_> {
+    fn drop(&mut self) {
+        while let Some(step) = self.steps.pop() {
+            step(self.ctx);
         }
     }
 }

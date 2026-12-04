@@ -68,8 +68,11 @@ fn plane(ctx: &Context, format: vk::Format, w: u32, h: u32) -> Result<Plane> {
         .initial_layout(vk::ImageLayout::UNDEFINED);
     // SAFETY: valid create infos.
     unsafe {
+        let mut undo = super::vk::Undo::new(ctx);
         let image = check(ctx.device.create_image(&info, None), "vkCreateImage (plane)")?;
+        undo.push(move |c| c.device.destroy_image(image, None));
         let memory = ctx.bind_image_memory(image, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        undo.push(move |c| c.device.free_memory(memory, None));
         let view = check(
             ctx.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
@@ -81,6 +84,7 @@ fn plane(ctx: &Context, format: vk::Format, w: u32, h: u32) -> Result<Plane> {
             ),
             "vkCreateImageView (plane)",
         )?;
+        undo.disarm();
         Ok(Plane { image, view, memory })
     }
 }
@@ -133,10 +137,13 @@ impl Converter {
         ];
         // SAFETY: valid create infos throughout.
         unsafe {
+            // Everything created is destroyed again if a later step fails.
+            let mut undo = super::vk::Undo::new(ctx);
             let set_layout = check(
                 d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None),
                 "vkCreateDescriptorSetLayout",
             )?;
+            undo.push(move |c| c.device.destroy_descriptor_set_layout(set_layout, None));
             let push = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 .size(std::mem::size_of::<Push>() as u32)];
@@ -148,11 +155,13 @@ impl Converter {
                 ),
                 "vkCreatePipelineLayout",
             )?;
+            undo.push(move |c| c.device.destroy_pipeline_layout(layout, None));
             let code = ash::util::read_spv(&mut std::io::Cursor::new(SPIRV)).map_err(|e| e.to_string())?;
             let module = check(
                 d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None),
                 "vkCreateShaderModule",
             )?;
+            undo.push(move |c| c.device.destroy_shader_module(module, None));
             let stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
@@ -164,7 +173,7 @@ impl Converter {
                     None,
                 )
                 .map_err(|(_, e)| format!("vkCreateComputePipelines: {e:?}"))?[0];
-            d.destroy_shader_module(module, None);
+            undo.push(move |c| c.device.destroy_pipeline(pipeline, None));
 
             let sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 4 },
@@ -174,6 +183,7 @@ impl Converter {
                 d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None),
                 "vkCreateDescriptorPool",
             )?;
+            undo.push(move |c| c.device.destroy_descriptor_pool(pool, None));
             let set = check(
                 d.allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set_layouts),
@@ -192,8 +202,18 @@ impl Converter {
                 ),
                 "vkCreateSampler",
             )?;
+            undo.push(move |c| c.device.destroy_sampler(sampler, None));
             let y = plane(ctx, vk::Format::R8_UNORM, width, height)?;
+            let (y_image, y_view, y_memory) = (y.image, y.view, y.memory);
+            undo.push(move |c| {
+                c.device.destroy_image_view(y_view, None);
+                c.device.destroy_image(y_image, None);
+                c.device.free_memory(y_memory, None);
+            });
             let cbcr = plane(ctx, vk::Format::R8G8_UNORM, width / 2, height / 2)?;
+            // Done: only the shader module goes (the pipeline keeps what it needs).
+            undo.disarm();
+            d.destroy_shader_module(module, None);
             let storage = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
             let (yi, ci) = (storage(y.view), storage(cbcr.view));
             d.update_descriptor_sets(
