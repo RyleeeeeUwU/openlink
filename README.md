@@ -33,17 +33,17 @@ headset-side rows only differ where the PC side does.
 
 | Feature | Windows | Linux |
 |---|---|---|
-| Audio and video streaming | ✅ Done (audio through Steam's virtual speakers and microphone, installed from the app) | ✅ Done |
+| Audio and video streaming | ✅ Done (Steam virtual audio) | ✅ Done |
 | Wi-Fi streaming | ✅ Done | ✅ Done |
-| Wired streaming (USB) | ✅ USB network link tested with a Quest 3 (no developer mode needed, 0 lost frames); ADB path tested with the mock headset | ❔ Untested (same code) |
+| Wired streaming (USB) | ✅ USB NCM + Fallback ADB | ❔ Untested (same code) |
 | SteamVR dashboard | ✅ Works correctly | 🟡 Functional, but jitters and glitches a lot |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
-| High performance | ✅ High encoding performance + Error correction | ✅ Unbelievable encoding performance + Error correction (AMD ONLY) |
+| High performance | ✅ High encoding performance + Error correction | ✅ Unbelievable encoding performance + Error correction |
 | Guided GUI setup | 📋 Planned | 📋 Planned |
 | Better GUI | 🟡 Compact status, settings and a statistics window; settings layout still needs work | 🟡 Compact status, settings and a statistics window; settings layout still needs work |
 | Quest GUI | 📋 Planned | 📋 Planned |
-| AMD GPU support | ✅ Done (RX 6800) | ✅ Done (RADV, RX 6000+) |
-| NVIDIA GPU support | ✅ Done (RTX 4060 Laptop) | ❌ Currently not functional |
+| AMD GPU support | ✅ Done | ✅ Done |
+| NVIDIA GPU support | ✅ Done | ❌ Currently not functional |
 | Battery status in SteamVR | ✅ Done | ✅ Done |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
 | Refresh rate picked live in SteamVR or the desktop app | ✅ Done | ✅ Done |
