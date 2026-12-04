@@ -324,9 +324,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 layer_flags = filter;
             }
         }
-        let latest = if frozen { None } else { output.lock().unwrap().next() };
+        let period_ns = state.predicted_display_period.as_nanos();
+        let latest = if frozen { None } else { output.lock().unwrap().next(period_ns) };
+        stats.frames_since_new += 1;
         if let Some((_, p)) = &latest {
             stats.slack_ms.push((openlink_protocol::time::monotonic_ns() - p.decoded_ns) as f32 * 1e-6);
+            stats.cadence(p.info.present_ns);
         }
         stats.displayed += 1;
         stats.new_pictures += latest.is_some() as u32;
@@ -631,11 +634,41 @@ struct Stats {
     slack_ms: Vec<f32>,
     /// Display frame period (ms), for the phase of the slack.
     period_ms: f32,
+    /// Per new picture: how many SteamVR vsyncs its stamp is after the last shown picture's,
+    /// and how many display frames after it it was shown. (1, 1) is smooth; (2, 2) is a frame
+    /// SteamVR never sent; (1, 2) a picture that came late; (2, 1) one skipped on the headset.
+    cadence: std::collections::BTreeMap<(u32, u32), u32>,
+    /// Kept across periods: the last shown picture's stamp, and display frames since.
+    last_present_ns: i64,
+    frames_since_new: u32,
+}
+
+impl Stats {
+    fn cadence(&mut self, present_ns: i64) {
+        let period_ns = (self.period_ms * 1e6) as i64;
+        if self.last_present_ns != 0 && period_ns > 0 {
+            let steps = ((present_ns - self.last_present_ns + period_ns / 2) / period_ns).clamp(0, 9) as u32;
+            *self.cadence.entry((steps, self.frames_since_new.min(9))).or_default() += 1;
+        }
+        self.last_present_ns = present_ns;
+        self.frames_since_new = 0;
+    }
 }
 
 impl Default for Stats {
     fn default() -> Self {
-        Self { since: std::time::Instant::now(), displayed: 0, new_pictures: 0, errors: Vec::new(), lead_ms: Vec::new(), slack_ms: Vec::new(), period_ms: 11.1 }
+        Self {
+            since: std::time::Instant::now(),
+            displayed: 0,
+            new_pictures: 0,
+            errors: Vec::new(),
+            lead_ms: Vec::new(),
+            slack_ms: Vec::new(),
+            period_ms: 11.1,
+            cadence: Default::default(),
+            last_present_ns: 0,
+            frames_since_new: 0,
+        }
     }
 }
 
@@ -747,8 +780,15 @@ impl Stats {
                 c.video_overflow
             );
         }
-        let period_ms = self.period_ms;
-        *self = Self { period_ms, ..Self::default() };
+        let irregular: Vec<String> =
+            self.cadence.iter().filter(|(k, _)| **k != (1, 1)).map(|((s, f), n)| format!("{s}v/{f}f x{n}")).collect();
+        log::info!(
+            "cadence: {} smooth, other (SteamVR vsyncs / display frames since the last picture): {}",
+            self.cadence.get(&(1, 1)).copied().unwrap_or(0),
+            if irregular.is_empty() { "none".to_string() } else { irregular.join(", ") }
+        );
+        let (period_ms, last_present_ns, frames_since_new) = (self.period_ms, self.last_present_ns, self.frames_since_new);
+        *self = Self { period_ms, last_present_ns, frames_since_new, ..Self::default() };
         shift
     }
 }

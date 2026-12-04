@@ -26,8 +26,8 @@ use openlink_protocol::time::monotonic_ns;
 use openlink_protocol::video_ipc::{self as vipc, DriverVideoMsg, RawAttachment};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -368,7 +368,7 @@ fn send_frame(
     c: &mut Compositor,
     base: &[SubmitLayerPerEye_t; 2],
     overlay: Option<&[SubmitLayerPerEye_t; 2]>,
-    now_ns: i64,
+    vsync_ns: i64,
     sync_texture: SharedTextureHandle_t,
 ) {
     let streamable = |h: SharedTextureHandle_t| {
@@ -395,7 +395,7 @@ fn send_frame(
         } else {
             base[0].mHmdPose
         },
-        present_ns: target_vsync_ns(now_ns),
+        present_ns: vsync_ns,
     };
     // Windows: the server's reads wait for the compositor's writes through a fence signalled
     // here. Linux: nothing to do (implicit dmabuf fences).
@@ -417,7 +417,9 @@ fn send_frame(
 unsafe extern "C" fn present(_this: *mut c_void, sync_texture: SharedTextureHandle_t) {
     crate::guard((), || {
         let now = Instant::now();
-        let now_ns = monotonic_ns();
+        // The vsync this frame is for, taken first so the frame's stamp, the pacing and the
+        // diagnostics agree on it.
+        let slot = claim_slot(monotonic_ns());
         let should_log = with(|c| {
             let layers = std::mem::take(&mut c.pending);
             // Stream the first layer we can read (an application's own layer uses textures
@@ -472,7 +474,7 @@ unsafe extern "C" fn present(_this: *mut c_void, sync_texture: SharedTextureHand
                         .filter(|l| is_compositor(l) && l.iter().all(|e| streamable(e.hTexture)))
                         .max_by_key(|l| rank(l[0].hTexture).1)
                 };
-                send_frame(c, base, overlay, now_ns, sync_texture);
+                send_frame(c, base, overlay, slot, sync_texture);
             }
             c.layer_counts.push_back(layers.len());
             c.presents.push_back(now);
@@ -493,6 +495,7 @@ unsafe extern "C" fn present(_this: *mut c_void, sync_texture: SharedTextureHand
                         c.new_content as f32 / secs,
                         c.repeated_content as f32 / secs
                     );
+                    log_vsync_diag(secs);
                 }
                 (c.new_content, c.repeated_content) = (0, 0);
                 c.last_log = Some(now);
@@ -556,11 +559,8 @@ unsafe extern "C" fn get_frame_timing(_this: *mut c_void, timing: *mut DriverDir
     })
 }
 
-/// Vsync events sent so far, for `PostPresent` to wait on the next one.
+/// Vsync events sent so far, to spot a compositor presenting more than once per vsync.
 static VSYNC_COUNT: Mutex<u64> = Mutex::new(0);
-static VSYNC_TICK: Condvar = Condvar::new();
-/// `VSYNC_COUNT` when the compositor last presented.
-static PRESENT_VSYNC: AtomicU64 = AtomicU64::new(0);
 /// Whether `PostPresent` holds the compositor until the vsync its frame is for.
 ///
 /// In driver direct mode SteamVR's compositor has no display to wait on: the header says
@@ -580,7 +580,6 @@ const UNPACED_INTERVALS: u32 = 10;
 /// whether the compositor is running faster than vsync.
 fn pace_check(c: &mut Compositor) {
     let vsync = *VSYNC_COUNT.lock().unwrap();
-    PRESENT_VSYNC.store(vsync, Ordering::Release);
     if vsync == 0 {
         return;
     }
@@ -598,17 +597,136 @@ fn pace_check(c: &mut Compositor) {
     c.last_present_vsync = vsync;
 }
 
-/// `PostPresent`, once pacing is on: blocks until the vsync after the one the compositor
-/// presented in, so its next frame starts on the vsync event like a real display's would.
-/// Gives up after two periods, so a stopped vsync thread cannot hang the compositor.
+/// Picks the vsync a present at `now_ns` is for, which the frame is stamped with and
+/// `PostPresent` holds the compositor until: the next one, unless (once pacing) the previous
+/// present already took it, so one frame goes out per vsync. Half a period of slack absorbs
+/// the headset's phase shifts of the vsync thread. Also counts the vsyncs that passed without
+/// a present, for the log.
+fn claim_slot(now_ns: i64) -> i64 {
+    let period = VSYNC_PERIOD_NS.load(Ordering::Acquire);
+    let mut slot = target_vsync_ns(now_ns);
+    if period <= 0 {
+        return slot;
+    }
+    let last = LAST_SLOT_NS.load(Ordering::Acquire);
+    if PACE_PRESENTS.load(Ordering::Acquire) {
+        while slot < last + period / 2 {
+            slot += period;
+        }
+    }
+    LAST_SLOT_NS.store(slot, Ordering::Release);
+    let mut d = DIAG.lock().unwrap();
+    if last != 0 && slot - last > period * 3 / 2 {
+        // Vsyncs that passed without a present: frames the headset never gets.
+        d.missed_slots += ((slot - last + period / 2) / period - 1) as u64;
+        d.gaps += 1;
+    }
+    let lead = slot - now_ns;
+    d.lead_sum_ns += lead;
+    d.lead_n += 1;
+    d.lead_min_ns = if d.lead_n == 1 { lead } else { d.lead_min_ns.min(lead) };
+    slot
+}
+
+/// Diagnostics of the vsync pacing over the last log period (see [`log_vsync_diag`]): whether
+/// frames are lost because the vsync thread wakes late, because the compositor misses vsyncs,
+/// or because `PostPresent` holds it for longer than one interval.
+#[derive(Default)]
+struct VsyncDiag {
+    /// Vsync events sent, those sent more than 1 ms late, and the latest one.
+    ticks: u64,
+    late_ticks: u64,
+    late_max_ns: i64,
+    /// Phase corrections from the headset: how many and their sum (+ = later).
+    shifts: u64,
+    shift_sum_ns: i64,
+    /// Vsyncs without a present, and the runs of them.
+    missed_slots: u64,
+    gaps: u64,
+    /// How long before the vsync it is for each present came (negative: after it).
+    lead_sum_ns: i64,
+    lead_n: u64,
+    lead_min_ns: i64,
+    /// `PostPresent` waits: how many, their total and longest, and those that hit the timeout.
+    waits: u64,
+    wait_sum_ns: i64,
+    wait_max_ns: i64,
+    wait_timeouts: u64,
+}
+
+static DIAG: Mutex<VsyncDiag> = Mutex::new(VsyncDiag {
+    ticks: 0,
+    late_ticks: 0,
+    late_max_ns: 0,
+    shifts: 0,
+    shift_sum_ns: 0,
+    missed_slots: 0,
+    gaps: 0,
+    lead_sum_ns: 0,
+    lead_n: 0,
+    lead_min_ns: 0,
+    waits: 0,
+    wait_sum_ns: 0,
+    wait_max_ns: 0,
+    wait_timeouts: 0,
+});
+
+/// Logs the pacing diagnostics gathered over `secs` seconds and starts a new period.
+fn log_vsync_diag(secs: f32) {
+    let d = std::mem::take(&mut *DIAG.lock().unwrap());
+    let ms = |ns: i64| ns as f64 / 1e6;
+    log::info!(
+        "vsync: {:.1} ticks/s ({} more than 1 ms late, latest {:.2} ms; {} headset shifts, {:+.2} ms in all); \
+         {} vsyncs without a present in {} gaps; present {:.2} ms before its vsync on average, {:.2} least; \
+         PostPresent held {} times, {:.2} ms average, {:.2} max, {} timed out",
+        d.ticks as f32 / secs,
+        d.late_ticks,
+        ms(d.late_max_ns),
+        d.shifts,
+        ms(d.shift_sum_ns),
+        d.missed_slots,
+        d.gaps,
+        if d.lead_n > 0 { ms(d.lead_sum_ns) / d.lead_n as f64 } else { 0.0 },
+        ms(d.lead_min_ns),
+        d.waits,
+        if d.waits > 0 { ms(d.wait_sum_ns) / d.waits as f64 } else { 0.0 },
+        ms(d.wait_max_ns),
+        d.wait_timeouts,
+    );
+}
+
+/// The vsync the last present was for ([`claim_slot`]).
+///
+/// Releasing the compositor 3 ms before that vsync instead (SteamVR's running start) was
+/// measured against releasing it at the vsync, in Beat Saber on an RTX 4060 Laptop GPU: no
+/// fewer missed vsyncs (1-17 against 2-6 per 5 s), and the game got its poses no earlier.
+static LAST_SLOT_NS: AtomicI64 = AtomicI64::new(0);
+
+/// `PostPresent`, once pacing is on: blocks until the vsync the compositor's frame is for, so
+/// its next frame starts on it like a real display's would, one frame per vsync. Never waits
+/// more than two periods.
 fn wait_for_vsync() {
     if !PACE_PRESENTS.load(Ordering::Acquire) {
         return;
     }
-    let presented = PRESENT_VSYNC.load(Ordering::Acquire);
-    let period = VSYNC_PERIOD_NS.load(Ordering::Acquire).clamp(1_000_000, 35_000_000) as u64;
-    let count = VSYNC_COUNT.lock().unwrap();
-    let _ = VSYNC_TICK.wait_timeout_while(count, Duration::from_nanos(2 * period), |n| *n <= presented);
+    let period = VSYNC_PERIOD_NS.load(Ordering::Acquire).clamp(1_000_000, 35_000_000);
+    let start = Instant::now();
+    let now = monotonic_ns();
+    // The vsync `Present` claimed for this frame (`claim_slot`).
+    let slot = LAST_SLOT_NS.load(Ordering::Acquire);
+    let wait = (slot - now).clamp(0, 2 * period);
+    let timed_out = wait == 2 * period;
+    if wait > 0 {
+        std::thread::sleep(Duration::from_nanos(wait as u64));
+    }
+    let waited = start.elapsed().as_nanos() as i64;
+    let mut d = DIAG.lock().unwrap();
+    d.waits += 1;
+    d.wait_sum_ns += waited;
+    d.wait_max_ns = d.wait_max_ns.max(waited);
+    if timed_out {
+        d.wait_timeouts += 1;
+    }
 }
 
 /// When the last vsync event fired and the period, for stamping frames with the vsync they
@@ -630,6 +748,9 @@ fn target_vsync_ns(now_ns: i64) -> i64 {
     last + ((now_ns - last) / period + 1) * period
 }
 
+/// The most one vsync interval is lengthened or shortened by the headset's phase corrections.
+const MAX_SHIFT_PER_VSYNC_NS: i64 = 100_000;
+
 /// Without a physical display SteamVR has no vsync, so the driver supplies it.
 pub struct VsyncThread {
     stop: Arc<AtomicBool>,
@@ -645,15 +766,23 @@ impl VsyncThread {
                 .name("openlink-vsync".into())
                 .spawn(move || {
                     let mut next = Instant::now();
+                    // Phase correction from the headset not applied yet (+ = later).
+                    let mut pending_shift: i64 = 0;
                     while !stop.load(Ordering::Acquire) {
                         let period = Duration::from_secs_f64(1.0 / refresh_hz().clamp(30.0, 240.0) as f64);
                         next += period;
-                        // Phase correction from the headset (one-shot, signed).
+                        // The headset's phase correction, spread over the following vsyncs at
+                        // most `MAX_SHIFT_PER_VSYNC_NS` each. Applied at once (up to 2.7 ms
+                        // every 5 s), a correction made one interval that much shorter, leaving
+                        // the game's frame that much less time.
                         let shift = VSYNC_SHIFT_NS.swap(0, Ordering::AcqRel);
-                        if shift > 0 {
-                            next += Duration::from_nanos(shift as u64);
-                        } else if shift < 0 {
-                            next = next.checked_sub(Duration::from_nanos((-shift) as u64)).unwrap_or(next);
+                        pending_shift += shift;
+                        let step = pending_shift.clamp(-MAX_SHIFT_PER_VSYNC_NS, MAX_SHIFT_PER_VSYNC_NS);
+                        pending_shift -= step;
+                        if step > 0 {
+                            next += Duration::from_nanos(step as u64);
+                        } else if step < 0 {
+                            next = next.checked_sub(Duration::from_nanos((-step) as u64)).unwrap_or(next);
                         }
                         let now = Instant::now();
                         if next > now {
@@ -661,11 +790,25 @@ impl VsyncThread {
                         } else {
                             next = now;
                         }
+                        {
+                            // How late the sleep woke (Windows timers can overshoot), and the
+                            // headset's corrections, for `log_vsync_diag`.
+                            let late = Instant::now().saturating_duration_since(next).as_nanos() as i64;
+                            let mut d = DIAG.lock().unwrap();
+                            d.ticks += 1;
+                            if late > 1_000_000 {
+                                d.late_ticks += 1;
+                            }
+                            d.late_max_ns = d.late_max_ns.max(late);
+                            if shift != 0 {
+                                d.shifts += 1;
+                                d.shift_sum_ns += shift;
+                            }
+                        }
                         LAST_VSYNC_NS.store(monotonic_ns(), Ordering::Release);
                         VSYNC_PERIOD_NS.store(period.as_nanos() as i64, Ordering::Release);
                         host().vsync_event(0.0);
                         *VSYNC_COUNT.lock().unwrap() += 1;
-                        VSYNC_TICK.notify_all();
                     }
                 })
                 .expect("spawn vsync thread")
