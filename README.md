@@ -38,7 +38,7 @@ headset-side rows only differ where the PC side does.
 | Wired streaming (USB) | ✅ USB NCM + Fallback ADB | ❔ Untested (same code) |
 | SteamVR dashboard | 🟡 Feels wobbly at times | ❌ Currently a hot mess |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
-| High performance | ✅ High encoding performance + Error correction | ✅ Unbelievable encoding performance + Error correction |
+| High performance | ✅ High encoding performance | ✅ Unbelievable encoding performance |
 | Guided GUI setup | 📋 Planned | 📋 Planned |
 | Better GUI | 🟡 Compact status, settings and a statistics window; settings layout still needs work | 🟡 Compact status, settings and a statistics window; settings layout still needs work |
 | Quest GUI | 📋 Planned | 📋 Planned |
