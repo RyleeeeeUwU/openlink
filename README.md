@@ -36,7 +36,7 @@ headset-side rows only differ where the PC side does.
 | Audio and video streaming | ✅ Done (Steam virtual audio) | ✅ Done |
 | Wi-Fi streaming | ✅ Done | ✅ Done |
 | Wired streaming (USB) | ✅ USB NCM + Fallback ADB | ❔ Untested (same code) |
-| SteamVR dashboard | ✅ Works correctly | 🟡 Functional, but jitters and glitches a lot |
+| SteamVR dashboard | 🟡 Feels wobbly at times | ❌ Currently a hot mess |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
 | High performance | ✅ High encoding performance + Error correction | ✅ Unbelievable encoding performance + Error correction |
 | Guided GUI setup | 📋 Planned | 📋 Planned |
@@ -45,7 +45,7 @@ headset-side rows only differ where the PC side does.
 | AMD GPU support | ✅ Done | ✅ Done |
 | NVIDIA GPU support | ✅ Done | ❌ Currently not functional |
 | Battery status in SteamVR | ✅ Done | ✅ Done |
-| Quest boundary and floor in SteamVR (no SteamVR room setup, Meta button recentres SteamVR) | ✅ Done | ✅ Done (not yet run on Linux) |
+| Quest boundary and floor in SteamVR | ✅ Done | ✅ Done (not yet run on Linux) |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
 | Refresh rate picked live in SteamVR or the desktop app | ✅ Done | ✅ Done |
 | Statistics screen | ✅ Done | ✅ Done (not yet run on Linux) |
