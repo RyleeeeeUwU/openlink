@@ -7,6 +7,7 @@
 //! `UnexpectedEof`. Nothing rides along: Windows handles travel inside the messages.
 
 use super::{MAX_MESSAGE, VIDEO_PORT};
+use crate::net::CloneSocket;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsRawSocket;
@@ -117,7 +118,7 @@ impl Channel {
         let (tx, rx) = sync_channel::<Vec<u8>>(QUEUE);
         let broken = Arc::new(AtomicBool::new(false));
         let writer = {
-            let mut out = stream.try_clone()?;
+            let mut out = stream.clone_socket()?;
             let broken = broken.clone();
             std::thread::Builder::new().name("openlink-video-tx".into()).spawn(move || {
                 for msg in rx {
@@ -132,7 +133,7 @@ impl Channel {
         Ok(Self {
             tx: Some(tx),
             broken,
-            reader: Mutex::new(Reader { stream: stream.try_clone()?, pending: Vec::new() }),
+            reader: Mutex::new(Reader { stream: stream.clone_socket()?, pending: Vec::new() }),
             stream,
             writer: Some(writer),
         })

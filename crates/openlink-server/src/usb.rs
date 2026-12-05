@@ -18,6 +18,7 @@
 
 use crate::config::{ConnectionMode, Settings};
 use crate::session::{Status, UsbLink};
+use openlink_protocol::net::CloneSocket;
 use openlink_protocol::{net, usb, SERVER_PORT};
 use std::io;
 use std::collections::HashMap;
@@ -369,7 +370,7 @@ fn open_peer(link: &UdpSocket, peer: SocketAddrV6) -> io::Result<Peer> {
     udp.set_read_timeout(Some(POLL))?;
     let stop = Arc::new(AtomicBool::new(false));
     {
-        let (rx, link, stop) = (udp.try_clone()?, link.try_clone()?, stop.clone());
+        let (rx, link, stop) = (udp.clone_socket()?, link.clone_socket()?, stop.clone());
         std::thread::Builder::new().name("usb-ncm-tx".into()).spawn(move || {
             let mut buf = [0u8; 65536];
             while !stop.load(Ordering::Acquire) {

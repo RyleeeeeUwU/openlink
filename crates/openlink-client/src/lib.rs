@@ -21,6 +21,7 @@ use openlink_protocol::{
     video, Batteries, ControllerModel, HapticPulse, HeadsetInfo, HeadsetMessage, HeadsetVideoStats,
     PlayArea, ServerMessage, StreamConfig, TrackingSample,
 };
+use openlink_protocol::net::CloneSocket;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -97,7 +98,7 @@ impl Client {
         let speakers = Arc::new(Mutex::new(JitterBuffer::new(audio::SPEAKER_CHANNELS, SPEAKER_MARGIN_MS)));
         let rx_speakers = speakers.clone();
 
-        let rx_sock = sock.try_clone()?;
+        let rx_sock = sock.clone_socket()?;
         let rx_state = state.clone();
         let video_loss_ppm = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let rx_loss = video_loss_ppm.clone();
@@ -194,7 +195,7 @@ impl Client {
     /// For the audio input callback: sends the microphone to the PC. Only wanted when
     /// [`StreamConfig::microphone`] is set.
     pub fn microphone(&self) -> std::io::Result<MicSender> {
-        Ok(MicSender { sock: self.sock.try_clone()?, packetizer: Packetizer::new(audio::Stream::Microphone) })
+        Ok(MicSender { sock: self.sock.clone_socket()?, packetizer: Packetizer::new(audio::Stream::Microphone) })
     }
 
     /// Complete, decodable video frames (starting at an IDR), oldest first. Can be taken once.
@@ -204,7 +205,7 @@ impl Client {
 
     /// For the render thread: reports when frames reach the display.
     pub fn frame_reporter(&self) -> std::io::Result<FrameReporter> {
-        Ok(FrameReporter { sock: self.sock.try_clone()? })
+        Ok(FrameReporter { sock: self.sock.clone_socket()? })
     }
 
     /// Live session state (welcome, video statistics), shared with the receive thread.

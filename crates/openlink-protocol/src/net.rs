@@ -1,7 +1,46 @@
 //! Sockets that behave the same on every platform.
 
 use std::io;
-use std::net::{ToSocketAddrs, UdpSocket};
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+
+/// `try_clone` for sockets, whose clone child processes do not inherit. Use it instead of
+/// `try_clone` everywhere.
+///
+/// On Windows std's `try_clone` gives an inheritable handle, so every process started while
+/// the clone is open gets a copy of the socket. The server starts `adb`, whose server keeps
+/// running in the background: it held the server's UDP ports after the server had quit, and the
+/// next start failed with "Only one usage of each socket address" (WSAEADDRINUSE) until
+/// `adb kill-server`. (Unix clones are close-on-exec already.)
+pub trait CloneSocket: Sized {
+    fn clone_socket(&self) -> io::Result<Self>;
+}
+
+macro_rules! clone_socket {
+    ($($t:ty),*) => {$(
+        impl CloneSocket for $t {
+            fn clone_socket(&self) -> io::Result<Self> {
+                let clone = self.try_clone()?;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::AsRawSocket;
+                    not_inherited(clone.as_raw_socket())?;
+                }
+                Ok(clone)
+            }
+        }
+    )*};
+}
+clone_socket!(UdpSocket, TcpStream);
+
+#[cfg(windows)]
+fn not_inherited(socket: std::os::windows::io::RawSocket) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    // SAFETY: a live socket handle owned by the caller.
+    if unsafe { SetHandleInformation(socket as usize as _, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Binds a UDP socket. On Windows it also stops the socket from failing its next receive with
 /// `WSAECONNRESET` after a datagram it sent was refused (an ICMP port unreachable): that is how
@@ -101,6 +140,21 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use std::time::Duration;
+
+    #[cfg(windows)]
+    #[test]
+    fn clones_are_not_inherited() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        let inherited = |s: &UdpSocket| {
+            let mut flags = 0u32;
+            // SAFETY: a live socket handle and a valid out pointer.
+            assert_ne!(unsafe { GetHandleInformation(s.as_raw_socket() as usize as _, &mut flags) }, 0);
+            flags & HANDLE_FLAG_INHERIT != 0
+        };
+        let a = bind_udp((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert!(!inherited(&a.clone_socket().unwrap()));
+    }
 
     #[test]
     fn a_refused_datagram_does_not_fail_the_next_receive() {

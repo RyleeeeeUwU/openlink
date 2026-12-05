@@ -14,6 +14,7 @@
 //! arrives. Each datagram is then framed as `[length: u16 LE][datagram]`, both ways.
 
 use std::io::{self, BufReader, Read, Write};
+use crate::net::CloneSocket;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -76,7 +77,7 @@ pub fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
 pub fn pump(tcp: TcpStream, udp: &UdpSocket, stop: &AtomicBool) -> io::Result<()> {
     let done = Arc::new(AtomicBool::new(false));
     let rx = {
-        let (mut tcp, udp, done) = (BufReader::with_capacity(BATCH, tcp.try_clone()?), udp.try_clone()?, done.clone());
+        let (mut tcp, udp, done) = (BufReader::with_capacity(BATCH, tcp.clone_socket()?), udp.clone_socket()?, done.clone());
         std::thread::Builder::new().name("usb-rx".into()).spawn(move || {
             let mut buf = Box::new([0u8; 65536]);
             while let Ok(n) = read_frame(&mut tcp, &mut buf) {

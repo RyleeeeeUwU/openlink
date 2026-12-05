@@ -18,6 +18,7 @@ use openlink_protocol::{
     Batteries, Codec, FromDriver, HeadsetInfo, HeadsetMessage, HeadsetVideoStats, ServerMessage, StreamConfig,
     ToDriver,
 };
+use openlink_protocol::net::CloneSocket;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -229,7 +230,7 @@ impl Session {
         let headset_sock = openlink_protocol::net::bind_udp((Ipv4Addr::UNSPECIFIED, proto::SERVER_PORT))?;
         headset_sock.set_read_timeout(Some(Duration::from_millis(10)))?;
         let driver_sock = openlink_protocol::net::bind_udp((Ipv4Addr::LOCALHOST, proto::SERVER_DRIVER_PORT))?;
-        let video_sock = headset_sock.try_clone()?;
+        let video_sock = headset_sock.clone_socket()?;
         set_send_buffer(&video_sock, 8 << 20);
         driver_sock.set_read_timeout(Some(Duration::from_millis(100)))?;
 
@@ -252,8 +253,8 @@ impl Session {
         let headset_thread = {
             let (shared, hs, ds) = (
                 shared.clone(),
-                headset_sock.try_clone()?,
-                driver_sock.try_clone()?,
+                headset_sock.clone_socket()?,
+                driver_sock.clone_socket()?,
             );
             std::thread::Builder::new()
                 .name("headset".into())
@@ -274,7 +275,7 @@ impl Session {
     }
 
     pub fn link(&self) -> std::io::Result<HeadsetLink> {
-        Ok(HeadsetLink { sock: self.sock.try_clone()?, shared: self.shared.clone() })
+        Ok(HeadsetLink { sock: self.sock.clone_socket()?, shared: self.shared.clone() })
     }
 }
 

@@ -10,6 +10,7 @@ use crate::ovr::{k_unTrackedDeviceIndexInvalid, prop, DriverPose_t};
 use crate::state::{display_cache, shared, DisplayConfig};
 use openlink_protocol::{self as proto, time::monotonic_ns, FromDriver, Hand, ToDriver};
 use openlink_tracking::{controller_raw_from_grip, to_driver_pose, ControllerModel};
+use openlink_protocol::net::CloneSocket;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -34,7 +35,7 @@ impl Link {
         let server = SocketAddr::from((Ipv4Addr::LOCALHOST, proto::SERVER_DRIVER_PORT));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let socket = socket.try_clone()?;
+            let socket = socket.clone_socket()?;
             let stop = stop.clone();
             std::thread::Builder::new()
                 .name("openlink-link".into())
