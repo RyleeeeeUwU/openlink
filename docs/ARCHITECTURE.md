@@ -92,6 +92,27 @@ SteamVR's own: it shows a device as standby when its orientation stays nearly co
 `/proximity` input is false. The controllers declare `Prop_ContainsProximitySensor_Bool` and
 report `/proximity` false once they have neither moved (1 cm, 2°) nor been touched for 15 s.
 
+### Play space: the Quest's floor and boundary, no SteamVR room setup
+
+The Quest already knows the room: its boundary (guardian) and floor. Poses are sent in a
+"play space" built on the headset (`quest/src/play_space.rs`): OpenXR's STAGE (the boundary's
+floor) with LOCAL's position and heading (where the user last recentred). So the floor is
+always the Quest's, and holding the Meta button turns and moves SteamVR's world exactly as it
+does a standalone app's, without touching the floor height. STAGE alone kept the floor but
+ignored recentring; LOCAL alone follows recentring but sits at eye height. The render loop
+re-reads LOCAL in STAGE a few times a second (a recentre or a redrawn boundary moves it) and
+publishes it with a generation number; the tracking thread rebuilds its space from it, so poses
+and the pictures' layer are always in the same space.
+
+SteamVR gets its whole chaperone setup from the driver (`driver/src/chaperone.rs`):
+`Prop_DriverProvidedChaperoneJson_String` holds a `chaperone_info.vrchap` universe with the
+standing zero pose at the tracking origin (SteamVR's floor is the headset's), the boundary's
+rectangle as play area and collision bounds (`HeadsetMessage::PlayArea`, sent again when a
+recentre moves it), and `Prop_DriverProvidedChaperoneVisibility_Bool` false hides SteamVR's own
+chaperone, since the Quest draws its boundary itself. The universe ID changed from "OLNK" so a
+room setup made in SteamVR for the old one cannot bring its own floor along. The last boundary
+is cached for the next SteamVR start, before a headset connects.
+
 ## Video pipeline
 
 | Stage | Windows | Linux |

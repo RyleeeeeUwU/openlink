@@ -45,6 +45,7 @@ headset-side rows only differ where the PC side does.
 | AMD GPU support | ✅ Done | ✅ Done |
 | NVIDIA GPU support | ✅ Done | ❌ Currently not functional |
 | Battery status in SteamVR | ✅ Done | ✅ Done |
+| Quest boundary and floor in SteamVR (no SteamVR room setup, Meta button recentres SteamVR) | ✅ Done | ✅ Done (not yet run on Linux) |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
 | Refresh rate picked live in SteamVR or the desktop app | ✅ Done | ✅ Done |
 | Statistics screen | ✅ Done | ✅ Done (not yet run on Linux) |

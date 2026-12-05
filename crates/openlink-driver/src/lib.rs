@@ -8,6 +8,7 @@
 
 #[cfg(windows)]
 mod audio;
+pub mod chaperone;
 pub mod devices;
 #[cfg(any(target_os = "linux", windows))]
 pub mod direct_mode;

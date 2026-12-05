@@ -177,6 +177,8 @@ pub struct Shared {
     pub photon_latency_us: AtomicU32,
     /// A headset is streaming tracking (blocks SteamVR's standby).
     pub tracking_active: std::sync::atomic::AtomicBool,
+    /// The headset's boundary, SteamVR's play area (see `chaperone`).
+    pub play_area: Mutex<openlink_protocol::PlayArea>,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -203,6 +205,7 @@ pub fn shared() -> &'static Shared {
             vsync_period_ns: std::sync::atomic::AtomicI64::new(0),
             photon_latency_us: AtomicU32::new(0),
             tracking_active: std::sync::atomic::AtomicBool::new(false),
+            play_area: Mutex::new(crate::chaperone::cache::load().unwrap_or_else(crate::chaperone::default_area)),
         }
     })
 }

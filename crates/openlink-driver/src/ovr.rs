@@ -77,6 +77,8 @@ pub mod prop {
     pub const CurrentUniverseId_Uint64: i32 = 2004;
     pub const IsOnDesktop_Bool: i32 = 2007;
     pub const DriverDirectModeSendsVsyncEvents_Bool: i32 = 2043;
+    pub const DriverProvidedChaperoneVisibility_Bool: i32 = 2076;
+    pub const DriverProvidedChaperoneJson_String: i32 = 2095;
     pub const Hmd_SupportsAppThrottling_Bool: i32 = 2106;
     pub const GraphicsAdapterLuid_Uint64: i32 = 2045;
     pub const DisplayAvailableFrameRates_Float_Array: i32 = 2080;

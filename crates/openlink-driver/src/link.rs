@@ -271,6 +271,7 @@ fn handle(msg: ToDriver, last_tracking: &mut Option<Instant>, presence: &mut [Pr
                 }
             }
         }
+        ToDriver::PlayArea(area) => crate::chaperone::update(area),
         ToDriver::Battery(b) => {
             let ids = [
                 s.hmd_id.load(Ordering::Acquire),

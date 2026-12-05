@@ -162,6 +162,11 @@ impl TrackingSource for Mock {
         })
     }
 
+    /// A 2.5 x 2 m boundary around the origin.
+    fn play_area(&mut self) -> Option<openlink_protocol::PlayArea> {
+        Some(openlink_protocol::PlayArea::centered(2.5, 2.0))
+    }
+
     /// Touch Plus, as a Quest 3 has.
     fn controllers(&mut self) -> Option<[Option<ControllerModel>; 2]> {
         Some([Some(ControllerModel::QuestPlus); 2])

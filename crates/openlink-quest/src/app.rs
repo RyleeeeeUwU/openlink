@@ -7,6 +7,7 @@
 
 use crate::decoder::{self, Output};
 use crate::egl;
+use crate::play_space::{self, PlayOrigin};
 use crate::render::Renderer;
 use crate::tracking::{Actions, XrTracking};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
@@ -99,6 +100,16 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let stage = session
         .create_reference_space(xr::ReferenceSpaceType::STAGE, xr::Posef::IDENTITY)
         .map_err(e("stage space"))?;
+    // Where the user last recentred (at eye height); with STAGE's floor it makes the play space.
+    let local = session
+        .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
+        .map_err(e("local space"))?;
+    // Tracking and the pictures' layer are in the play space (see `play_space`). It is STAGE
+    // until LOCAL has been located once.
+    let origin = Arc::new(PlayOrigin::default());
+    let mut play = play_space::create(&session, xr::Posef::IDENTITY).map_err(e("play space"))?;
+    let mut origin_checked: Option<std::time::Instant> = None;
+    let mut session_began: Option<std::time::Instant> = None;
     let views = instance
         .enumerate_view_configuration_views(system, xr::ViewConfigurationType::PRIMARY_STEREO)
         .map_err(e("view configuration"))?;
@@ -185,6 +196,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         xr::SessionState::READY => {
                             session.begin(xr::ViewConfigurationType::PRIMARY_STEREO).map_err(e("xrBeginSession"))?;
                             session_running = true;
+                            session_began.get_or_insert_with(std::time::Instant::now);
                             request_sustained_performance(&instance, &session);
                         }
                         xr::SessionState::STOPPING => {
@@ -194,6 +206,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => quit = true,
                         _ => {}
                     }
+                }
+                // Holding the Meta button recentres LOCAL (and redrawing the boundary moves
+                // STAGE); the play space is re-read right away and then follows.
+                ReferenceSpaceChangePending(c) => {
+                    log::info!("{:?} space changing (recentre or new boundary)", c.reference_space_type());
+                    origin_checked = None;
                 }
                 DisplayRefreshRateChangedFB(r) => {
                     log::info!("display switched from {} to {} Hz", r.from_display_refresh_rate(), r.to_display_refresh_rate());
@@ -226,10 +244,34 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         stream.begin().map_err(e("xrBeginFrame"))?;
 
+        // Follow recentres: re-read where LOCAL is on the boundary's floor a few times a second.
+        if origin_checked.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+            origin_checked = Some(std::time::Instant::now());
+            if let Ok(loc) = local.locate(&stage, state.predicted_display_time) {
+                let valid = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+                if loc.location_flags.contains(valid) && origin.update(loc.pose) {
+                    let (generation, o) = origin.get();
+                    log::info!(
+                        "play space {generation}: origin ({:.2}, {:.2}) m on the boundary's floor, heading {:.1} degrees",
+                        o.position.x,
+                        o.position.z,
+                        2.0 * o.orientation.y.atan2(o.orientation.w).to_degrees()
+                    );
+                    match play_space::create(&session, o) {
+                        Ok(space) => play = space,
+                        Err(err) => log::warn!("cannot rebuild the play space: {err}"),
+                    }
+                }
+            }
+        }
+
         // Once the views are known, the headset can describe itself and connect.
-        if actions.is_some() {
+        // And once the play space is known (or LOCAL could not be located for a while), so the
+        // first poses SteamVR sees are not in a space about to move.
+        let origin_ready = origin.known() || session_began.is_some_and(|t| t.elapsed() > Duration::from_secs(3));
+        if actions.is_some() && origin_ready {
             if let Ok((flags, v)) =
-                session.locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, state.predicted_display_time, &stage)
+                session.locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, state.predicted_display_time, &play)
             {
                 if flags.contains(xr::ViewStateFlags::POSITION_VALID) && v.len() == 2 {
                     let (a, b) = (v[0].pose.position, v[1].pose.position);
@@ -253,11 +295,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     };
                     log::info!("headset: {info:?}");
                     let actions = actions.take().unwrap();
+                    let (play_generation, play_origin) = origin.get();
                     let tracking = XrTracking {
                         session: session.clone().into_any_graphics(),
-                        stage: session
-                            .create_reference_space(xr::ReferenceSpaceType::STAGE, xr::Posef::IDENTITY)
-                            .map_err(e("stage space"))?,
+                        play: play_space::create(&session, play_origin).map_err(e("play space"))?,
+                        origin: origin.clone(),
+                        play_generation,
+                        play_area: None,
                         view: session
                             .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
                             .map_err(e("view space"))?,
@@ -369,7 +413,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let info = picture.info;
         if last_present_ns != Some(info.present_ns) {
             last_present_ns = Some(info.present_ns);
-            if let Ok((loc, vel)) = head.relate(&stage, state.predicted_display_time) {
+            if let Ok((loc, vel)) = head.relate(&play, state.predicted_display_time) {
                 stats.pose_error(&info.render_pose, &loc.pose, &vel.angular_velocity);
             }
             if let Some(c) = client.get() {
@@ -395,7 +439,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 )
             })
             .collect();
-        let layer = xr::CompositionLayerProjection::new().space(&stage).views(&views);
+        let layer = xr::CompositionLayerProjection::new().space(&play).views(&views);
         // How the runtime's compositor filters the layer onto the display (see `layer_filter`).
         let settings = xr::sys::CompositionLayerSettingsFB {
             ty: xr::sys::CompositionLayerSettingsFB::TYPE,

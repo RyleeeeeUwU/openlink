@@ -2,13 +2,15 @@
 //! prediction), plus controller input and haptics.
 
 use openlink_client::TrackingSource;
+use crate::play_space::{self, PlayOrigin};
 use openlink_protocol::{
-    buttons, Batteries, ControllerInput, ControllerModel, ControllerState, HapticPulse, HeadsetInfo, Motion, MotionFlags, Pose,
-    TrackingSample,
+    buttons, Batteries, ControllerInput, ControllerModel, ControllerState, HapticPulse, HeadsetInfo, Motion, MotionFlags,
+    PlayArea, Pose, TrackingSample,
 };
 use openxr as xr;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const HANDS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
 
@@ -115,7 +117,15 @@ pub struct XrTracking {
     pub instance: xr::Instance,
     pub session: xr::Session<xr::AnyGraphics>,
     pub actions: Actions,
-    pub stage: xr::Space,
+    /// Where everything is located: the boundary's floor at the last recentre (`play_space`),
+    /// rebuilt from `origin` whenever the render loop moves it.
+    pub play: xr::Space,
+    pub origin: Arc<PlayOrigin>,
+    /// `origin`'s generation `play` was built from.
+    pub play_generation: u64,
+    /// The boundary in `play`, and when it was read (re-read every second: the user can redraw
+    /// the boundary without a recentre).
+    pub play_area: Option<(Instant, Option<PlayArea>)>,
     pub view: xr::Space,
     pub grips: [xr::Space; 2],
     pub info: HeadsetInfo,
@@ -147,7 +157,7 @@ impl XrTracking {
         if !a.grip.is_active(s, path).unwrap_or(false) {
             return None;
         }
-        let motion = relate(&self.grips[hand], &self.stage, t);
+        let motion = relate(&self.grips[hand], &self.play, t);
         let b = |action: &xr::Action<bool>, bit: u32| {
             if action.state(s, path).map(|st| st.current_state).unwrap_or(false) {
                 bit
@@ -175,6 +185,27 @@ impl XrTracking {
             thumbstick: [stick.x, stick.y],
         };
         Some(ControllerState { motion, input })
+    }
+}
+
+impl XrTracking {
+    /// Rebuilds the play space when the render loop has moved its origin (a recentre).
+    fn follow_origin(&mut self) {
+        let (generation, origin) = self.origin.get();
+        if generation == self.play_generation {
+            return;
+        }
+        match play_space::create(&self.session, origin) {
+            Ok(space) => {
+                self.play = space;
+                self.play_generation = generation;
+                // The boundary moved with it; the next status read sends it at once.
+                self.play_area = None;
+                // The last head pose is in the old space.
+                self.last_hmd = None;
+            }
+            Err(err) => log::warn!("cannot rebuild the play space: {err}"),
+        }
     }
 }
 
@@ -213,6 +244,7 @@ impl TrackingSource for XrTracking {
     }
 
     fn sample(&mut self, time_ns: i64) -> TrackingSample {
+        self.follow_origin();
         let t = self.xr_time(time_ns);
         // Fails harmlessly (not focused) while the app is in the background.
         let _ = self.session.sync_actions(&[xr::ActiveActionSet::new(&self.actions.set)]);
@@ -220,8 +252,8 @@ impl TrackingSource for XrTracking {
         // Orientation is predicted the whole way; the display's reprojection absorbs what is
         // left. Position only a little: extrapolated head translation turns every small
         // movement into swimming parallax, which reprojection cannot undo.
-        let mut hmd = relate(&self.view, &self.stage, self.xr_time(time_ns + horizon_ns));
-        let near = relate(&self.view, &self.stage, self.xr_time(time_ns + horizon_ns / 4));
+        let mut hmd = relate(&self.view, &self.play, self.xr_time(time_ns + horizon_ns));
+        let near = relate(&self.view, &self.play, self.xr_time(time_ns + horizon_ns / 4));
         if near.flags.is_valid() {
             hmd.pose.position = near.pose.position;
         }
@@ -242,6 +274,18 @@ impl TrackingSource for XrTracking {
             hmd,
             controllers: [self.controller(0, t), self.controller(1, t)],
         }
+    }
+
+    fn play_area(&mut self) -> Option<PlayArea> {
+        if let Some((read, area)) = self.play_area {
+            if read.elapsed() < Duration::from_secs(1) {
+                return area;
+            }
+        }
+        let bounds = self.session.reference_space_bounds_rect(xr::ReferenceSpaceType::STAGE).ok().flatten();
+        let area = bounds.filter(|b| b.width > 0.0 && b.height > 0.0).map(|b| play_space::play_area(b, self.origin.get().1));
+        self.play_area = Some((Instant::now(), area));
+        area
     }
 
     fn controllers(&mut self) -> Option<[Option<ControllerModel>; 2]> {

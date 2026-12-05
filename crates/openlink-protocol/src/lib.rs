@@ -30,7 +30,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: [u8; 4] = *b"OLNK";
 /// Bumped on any incompatible change to a message below.
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 
 /// [`HeadsetInfo::high_refresh_rates`] by model name, for the headset to probe before it has a
 /// `HeadsetInfo`.
@@ -417,6 +417,26 @@ pub struct Batteries {
     pub controllers: [Option<BatteryState>; 2],
 }
 
+/// The headset's boundary (the Quest's guardian), in the space tracking is sent in: its floor
+/// is y = 0 and its origin is where the user last recentred (see the Quest app's `play_space`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlayArea {
+    /// Width (along its own X) and depth (along its own Z) of the largest rectangle inside the
+    /// boundary, metres: what OpenXR reports for the STAGE space and SteamVR calls the play area.
+    pub size: [f32; 2],
+    /// That rectangle's corners on the floor, `[x, z]` in tracking space, in order around it.
+    /// They only line up with the axes until the user recentres facing another way.
+    pub corners: [[f32; 2]; 4],
+}
+
+impl PlayArea {
+    /// A `width` x `depth` rectangle centred on the origin and aligned with its axes.
+    pub fn centered(width: f32, depth: f32) -> Self {
+        let (x, z) = (width / 2.0, depth / 2.0);
+        Self { size: [width, depth], corners: [[-x, -z], [x, -z], [x, z], [-x, z]] }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HapticPulse {
     pub hand: Hand,
@@ -503,6 +523,9 @@ pub enum HeadsetMessage {
     /// The headset's video counters since it connected, sent every second for the desktop
     /// app's statistics (the server works out rates from consecutive reports).
     VideoStats(HeadsetVideoStats),
+    /// The boundary, sent every few seconds like [`HeadsetMessage::Battery`] and at once when it
+    /// changes (a recentre moves it). Never sent by a headset without one.
+    PlayArea(PlayArea),
     Disconnect,
 }
 
@@ -564,6 +587,8 @@ pub enum ToDriver {
     VsyncShift {
         shift_ns: i64,
     },
+    /// The headset's boundary, given to SteamVR as its play area.
+    PlayArea(PlayArea),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

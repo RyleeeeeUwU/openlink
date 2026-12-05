@@ -119,7 +119,8 @@ unsafe extern "C" fn hmd_activate(_this: *mut c_void, id: u32) -> EVRInitError {
         set_frame_rates(c, &d.refresh_rates);
         h.set_f32(c, prop::UserIpdMeters_Float, d.ipd_m);
         h.set_f32(c, prop::SecondsFromVsyncToPhotons_Float, 0.0);
-        h.set_u64(c, prop::CurrentUniverseId_Uint64, 0x4F4C_4E4B); // "OLNK"
+        // The universe and its play area, the headset's own (no SteamVR room setup).
+        crate::chaperone::apply(id, &s.play_area.lock().unwrap());
         h.set_bool(c, prop::IsOnDesktop_Bool, false);
         h.set_bool(c, prop::DriverDirectModeSendsVsyncEvents_Bool, use_direct_mode());
         // Per-application "Throttling Behavior" in SteamVR's video settings (frame rate and

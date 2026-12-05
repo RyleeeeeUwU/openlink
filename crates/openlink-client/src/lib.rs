@@ -19,7 +19,7 @@ use openlink_protocol::{
     audio::{self, JitterBuffer, Packetizer},
     time::monotonic_ns,
     video, Batteries, ControllerModel, HapticPulse, HeadsetInfo, HeadsetMessage, HeadsetVideoStats,
-    ServerMessage, StreamConfig, TrackingSample,
+    PlayArea, ServerMessage, StreamConfig, TrackingSample,
 };
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +40,11 @@ pub trait TrackingSource {
     /// The controllers in use (left, right), read every [`STATUS_PERIOD`]; `None` if this
     /// source cannot tell.
     fn controllers(&mut self) -> Option<[Option<ControllerModel>; 2]> {
+        None
+    }
+    /// The boundary in tracking space, read every [`STATUS_PERIOD`] and checked for changes on
+    /// every sample, so it must be quick; `None` while the headset has none.
+    fn play_area(&mut self) -> Option<PlayArea> {
         None
     }
 }
@@ -219,6 +224,7 @@ impl Client {
         let mut seq = 0u32;
         let mut last_status: Option<Instant> = None;
         let mut last_stats: Option<Instant> = None;
+        let mut last_play_area: Option<PlayArea> = None;
 
         while !stop.load(Ordering::Acquire) {
             let welcomed = self.state.lock().unwrap().welcome.is_some();
@@ -234,7 +240,14 @@ impl Client {
                     .sock
                     .send(&proto::encode(&HeadsetMessage::Tracking { seq, sample }));
                 seq = seq.wrapping_add(1);
-                if last_status.is_none_or(|t| t.elapsed() >= STATUS_PERIOD) {
+                let status_due = last_status.is_none_or(|t| t.elapsed() >= STATUS_PERIOD);
+                // A recentre moves the boundary in tracking space: send that straight away.
+                let play_area = source.play_area();
+                if let Some(a) = play_area.filter(|_| status_due || play_area != last_play_area) {
+                    let _ = self.sock.send(&proto::encode(&HeadsetMessage::PlayArea(a)));
+                }
+                last_play_area = play_area;
+                if status_due {
                     last_status = Some(Instant::now());
                     if let Some(b) = source.battery() {
                         let _ = self.sock.send(&proto::encode(&HeadsetMessage::Battery(b)));

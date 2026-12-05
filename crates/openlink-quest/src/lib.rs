@@ -8,6 +8,7 @@ mod battery;
 mod wifi;
 mod decoder;
 mod egl;
+mod play_space;
 mod render;
 mod tracking;
 mod usb_net;
