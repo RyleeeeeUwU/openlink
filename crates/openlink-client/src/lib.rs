@@ -310,8 +310,7 @@ fn on_video(
                 let _ = sock.send(&proto::encode(&HeadsetMessage::VideoLoss { frame: f.number }));
             }
         },
-        Err(video::Event::Loss) => {
-            let frame = reassembler.stats.lost_frames as u32;
+        Err(video::Event::Loss { frame }) => {
             let _ = sock.send(&proto::encode(&HeadsetMessage::VideoLoss { frame }));
         }
         Err(video::Event::Pending) => {}

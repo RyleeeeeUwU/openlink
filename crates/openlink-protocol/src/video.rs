@@ -15,7 +15,9 @@
 //! frame when a block loses more than its parity. All integers little-endian.
 //!
 //! Frames are numbered consecutively, so a gap tells the headset a frame was lost. It then
-//! drops frames until the next IDR and sends [`crate::HeadsetMessage::VideoLoss`].
+//! drops frames until the next IDR and sends [`crate::HeadsetMessage::VideoLoss`] for every
+//! frame it loses or drops meanwhile: the server ignores the requests an IDR already on its
+//! way answers, so an IDR lost too is asked for again within a frame.
 
 use crate::{fec, Pose, MAX_DATAGRAM, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
@@ -154,13 +156,13 @@ pub enum Event {
     /// Nothing complete yet.
     Pending,
     /// The stream needs an IDR (frames were lost, or none has arrived yet); frames are
-    /// dropped until one comes. The headset should tell the server (once per `Loss`).
-    Loss,
+    /// dropped until one comes. Repeated for every frame lost or dropped meanwhile, with the
+    /// newest frame number seen: the headset should pass each to the server, which asks the
+    /// encoder again only once that frame is newer than the last IDR it sent. Asking only
+    /// every 30 dropped frames froze the picture for a third of a second each time the IDR,
+    /// several times a normal frame and so the likeliest to lose a datagram, was lost too.
+    Loss { frame: u32 },
 }
-
-/// While waiting for an IDR, ask again every this many dropped frames, in case the IDR the
-/// server sent was lost too (or the server never heard the first request).
-const IDR_REQUEST_INTERVAL: u64 = 30;
 /// Frames further behind the last one than this are a restarted count, not reordering.
 const RESTART_DISTANCE: i32 = 300;
 
@@ -289,14 +291,14 @@ impl Reassembler {
                 self.current = Some(Partial::new(number, data_len, fec_percent, block));
             }
         }
-        let report = missed > 0 && !self.need_idr;
+        let report = missed > 0;
         if missed > 0 {
             self.stats.lost_frames += missed;
             self.need_idr = true;
         }
         let r = self.add(index, data_len, fec_percent, block, datagram);
         if report && r.is_err() {
-            return Err(Event::Loss);
+            return Err(Event::Loss { frame: number });
         }
         r
     }
@@ -357,7 +359,7 @@ impl Reassembler {
         let Some((info, start)) = parsed else { return Err(Event::Pending) };
         if self.need_idr && !info.idr {
             self.stats.dropped_frames += 1;
-            return Err(if self.stats.dropped_frames % IDR_REQUEST_INTERVAL == 1 { Event::Loss } else { Event::Pending });
+            return Err(Event::Loss { frame: p.number });
         }
         self.need_idr = false;
         self.stats.frames += 1;
@@ -406,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_idr_and_reports_loss_once() {
+    fn waits_for_idr_and_reports_loss() {
         let mut p = Packetizer::default();
         let mut r = Reassembler::default();
         // A P frame before any IDR is dropped.
@@ -423,7 +425,8 @@ mod tests {
         }
         let f3 = packets(&mut p, false, 3000);
         let events: Vec<_> = f3.iter().map(|d| r.push(d)).collect();
-        assert_eq!(events[0], Err(Event::Loss));
+        assert_eq!(events[0], Err(Event::Loss { frame: 3 }));
+        assert_eq!(events.last(), Some(&Err(Event::Loss { frame: 3 })), "dropped: asks again");
         assert!(events.iter().all(|e| e.is_err()), "P frames are dropped until an IDR");
         assert_eq!(r.stats.lost_frames, 1);
         // The P frame before the first IDR, and frame 3.
@@ -443,12 +446,12 @@ mod tests {
         let mut requests = 0;
         for _ in 0..100 {
             for d in packets(&mut p, false, 10) {
-                if r.push(&d) == Err(Event::Loss) {
+                if matches!(r.push(&d), Err(Event::Loss { .. })) {
                     requests += 1;
                 }
             }
         }
-        assert!(requests >= 3, "{requests} IDR requests in 100 dropped frames");
+        assert_eq!(requests, 100, "one IDR request per dropped frame");
         assert!(packets(&mut p, true, 10).iter().map(|d| r.push(d)).any(|x| x.is_ok()));
     }
 
@@ -472,7 +475,7 @@ mod tests {
         let mut r = Reassembler::default();
         assert!(packets(&mut p, true, 10).iter().map(|d| r.push(d)).any(|x| x.is_ok()));
         let _lost = packets(&mut p, false, 10);
-        assert_eq!(r.push(&packets(&mut p, false, 10)[0]), Err(Event::Loss));
+        assert_eq!(r.push(&packets(&mut p, false, 10)[0]), Err(Event::Loss { frame: 2 }));
         assert_eq!(r.stats.lost_frames, 1);
     }
 
@@ -514,7 +517,7 @@ mod tests {
         f2.drain(0..2);
         assert!(f2.iter().all(|d| r.push(d).is_err()));
         let f3 = packets_fec(&mut p, false, 5000, 10);
-        assert_eq!(r.push(&f3[0]), Err(Event::Loss));
+        assert_eq!(r.push(&f3[0]), Err(Event::Loss { frame: 2 }));
         assert_eq!(r.stats.lost_frames, 1);
         assert_eq!(r.stats.shards_lost, 1, "one shard short of decoding: {:?}", r.stats);
     }

@@ -122,7 +122,7 @@ fn spawn_sender(sink: Option<Arc<HeadsetLink>>) -> std::sync::mpsc::SyncSender<(
                 sink.note_sent(info.present_ns, proto::time::monotonic_ns());
                 let start = Instant::now();
                 let mut sent = 0usize;
-                packetizer.packetize(&info, &bitstream, sink.fec_percent(), |d| {
+                let number = packetizer.packetize(&info, &bitstream, sink.fec_percent(), |d| {
                     let due = Duration::from_secs_f64(sent as f64 * 8.0 / PACING_BPS);
                     while start.elapsed() < due {
                         std::hint::spin_loop();
@@ -130,6 +130,9 @@ fn spawn_sender(sink: Option<Arc<HeadsetLink>>) -> std::sync::mpsc::SyncSender<(
                     let _ = sink.send(d, addr);
                     sent += d.len();
                 });
+                if info.idr {
+                    sink.note_idr_sent(number);
+                }
             }
         })
         .expect("spawn video sender");

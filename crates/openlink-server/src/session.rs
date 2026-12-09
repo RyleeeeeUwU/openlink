@@ -144,8 +144,9 @@ struct Shared {
     /// Microphone audio from the headset, waiting to be recorded.
     mic: Mutex<JitterBuffer>,
     audio_levels: Arc<AudioLevels>,
-    /// The headset needs an IDR: it just connected, or reported lost video.
-    idr_requested: AtomicBool,
+    /// Whether the headset needs an IDR (it just connected, or reported lost video), and the
+    /// one that answers it.
+    idr: Mutex<IdrState>,
     /// When recent frames started going out on the network (present time, send start, both
     /// PC clock), so the headset's report of a frame splits its latency into the PC's share
     /// and the network's.
@@ -153,6 +154,51 @@ struct Shared {
     /// The bitrate and parity the video uses now (`abr.rs`).
     abr: Mutex<Abr>,
     stop: AtomicBool,
+}
+
+/// How long an IDR asked of the encoder may take to go out before a new loss report asks
+/// again anyway (the encoder normally answers within a frame or two; this only covers a
+/// request the video pipeline dropped, e.g. while no headset address was known).
+const IDR_PENDING_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Frames an IDR request may be behind the last IDR sent and still be answered by it. Further
+/// behind is a restarted frame count (a new video pipeline), not an old request.
+const IDR_REQUEST_REORDER: i32 = 300;
+
+/// The headset repeats its IDR request for every frame it loses or drops while it waits, so
+/// an IDR that is itself lost is asked for again within a frame. Each IDR is several times a
+/// normal frame, so the requests that one already sent or being encoded answers are ignored.
+#[derive(Default)]
+struct IdrState {
+    /// The encoder has yet to take the request ([`HeadsetLink::take_idr_request`]).
+    requested: bool,
+    /// Since when an IDR has been asked for and has not gone out yet.
+    pending: Option<Instant>,
+    /// Frame number of the last IDR sent.
+    last_sent: Option<u32>,
+}
+
+impl IdrState {
+    /// Asks for an IDR regardless of what was sent (a new session or stream).
+    fn force(&mut self) {
+        self.requested = true;
+        self.pending = Some(Instant::now());
+        self.last_sent = None;
+    }
+
+    /// The headset lost or dropped frame `frame` waiting for an IDR. Returns whether that
+    /// asked the encoder for a new one.
+    fn on_loss(&mut self, frame: u32) -> bool {
+        if self.pending.is_some_and(|t| t.elapsed() < IDR_PENDING_TIMEOUT) {
+            return false; // the IDR on its way is newer than anything the headset has seen
+        }
+        let behind = self.last_sent.map(|n| n.wrapping_sub(frame) as i32);
+        if behind.is_some_and(|b| (1..IDR_REQUEST_REORDER).contains(&b)) {
+            return false; // a frame from before the last IDR, which is still arriving
+        }
+        self.force();
+        true
+    }
 }
 
 /// What the video and audio services use to reach the headset: the session's own socket, so
@@ -184,7 +230,14 @@ impl HeadsetLink {
 
     /// Whether an IDR was requested since the last call.
     pub fn take_idr_request(&self) -> bool {
-        self.shared.idr_requested.swap(false, Ordering::AcqRel)
+        std::mem::take(&mut self.shared.idr.lock().unwrap().requested)
+    }
+
+    /// Notes that the IDR answering the last request went out as frame `number`.
+    pub fn note_idr_sent(&self, number: u32) {
+        let mut idr = self.shared.idr.lock().unwrap();
+        idr.pending = None;
+        idr.last_sent = Some(number);
     }
 
     /// The bitrate to encode at now: the setting, or less while adaptive bitrate has backed off.
@@ -244,7 +297,7 @@ impl Session {
             headset_info: Mutex::new(None),
             stream: Mutex::new(None),
             mic: Mutex::new(JitterBuffer::new(audio::MIC_CHANNELS, MIC_MARGIN_MS)),
-            idr_requested: AtomicBool::new(false),
+            idr: Mutex::new(IdrState::default()),
             sent: Mutex::new(std::collections::VecDeque::new()),
             abr: Mutex::new(abr),
             stop: AtomicBool::new(false),
@@ -486,7 +539,7 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
                 if have.as_ref() != Some(&cfg) {
                     log::info!("settings changed; streaming {cfg:?}");
                     // The headset needs a fresh decoder, which starts at an IDR.
-                    shared.idr_requested.store(true, Ordering::Release);
+                    shared.idr.lock().unwrap().force();
                     welcome(shared, &sock, &driver_sock, addr, info, cfg);
                     last_welcome = Instant::now();
                 } else if let Some(cfg) = have.filter(|_| last_welcome.elapsed() >= WELCOME_REPEAT) {
@@ -542,7 +595,7 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
             if current != Some(from) {
                 log::info!("headset {} connected from {from}", info.model);
                 clock = ClockSync::default();
-                shared.idr_requested.store(true, Ordering::Release);
+                shared.idr.lock().unwrap().force();
                 *shared.abr.lock().unwrap() = Abr::new(settings_max_bps(&shared.settings.lock().unwrap()));
             }
             if current != Some(from) {
@@ -665,9 +718,10 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
                 to_driver(&driver_sock, &ToDriver::VsyncShift { shift_ns });
             }
             HeadsetMessage::VideoLoss { frame } => {
-                log::debug!("headset lost video at frame {frame}");
-                second.idr_requests += 1;
-                shared.idr_requested.store(true, Ordering::Release);
+                if shared.idr.lock().unwrap().on_loss(frame) {
+                    log::debug!("headset lost video at frame {frame}");
+                    second.idr_requests += 1;
+                }
             }
             HeadsetMessage::VideoStats(v) => {
                 let second = {
@@ -924,5 +978,55 @@ fn driver_loop(shared: &Shared, sock: UdpSocket, headset_sock: UdpSocket) {
             }
             Err(e) => log::debug!("bad driver datagram: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sent(idr: &mut IdrState, number: u32) {
+        idr.requested = false;
+        idr.pending = None;
+        idr.last_sent = Some(number);
+    }
+
+    #[test]
+    fn idr_requests_answered_by_one_on_its_way_are_ignored() {
+        let mut idr = IdrState::default();
+        assert!(idr.on_loss(10));
+        assert!(idr.requested);
+        // The headset keeps reporting every frame it drops until the IDR arrives.
+        idr.requested = false;
+        assert!(!idr.on_loss(11) && !idr.on_loss(12));
+        sent(&mut idr, 14);
+        // Frames sent before the IDR are still arriving.
+        assert!(!idr.on_loss(13));
+        assert!(!idr.requested);
+    }
+
+    #[test]
+    fn lost_idr_is_asked_for_again() {
+        let mut idr = IdrState::default();
+        assert!(idr.on_loss(10));
+        sent(&mut idr, 14);
+        // The IDR was lost too: the next frame dropped after it asks again.
+        assert!(idr.on_loss(15));
+        assert!(idr.requested);
+    }
+
+    #[test]
+    fn restarted_frame_count_still_gets_an_idr() {
+        let mut idr = IdrState::default();
+        sent(&mut idr, 100_000);
+        assert!(idr.on_loss(3));
+    }
+
+    #[test]
+    fn request_the_pipeline_dropped_is_repeated() {
+        let mut idr = IdrState::default();
+        assert!(idr.on_loss(10));
+        idr.pending = Some(Instant::now() - IDR_PENDING_TIMEOUT);
+        assert!(idr.on_loss(40));
     }
 }

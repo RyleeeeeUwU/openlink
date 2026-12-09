@@ -30,7 +30,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: [u8; 4] = *b"OLNK";
 /// Bumped on any incompatible change to a message below.
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
 
 /// [`HeadsetInfo::high_refresh_rates`] by model name, for the headset to probe before it has a
 /// `HeadsetInfo`.
@@ -493,8 +493,9 @@ pub enum HeadsetMessage {
     /// The controllers actually in use (left, right), `None` while a hand has none. Sent every
     /// few seconds like [`HeadsetMessage::Battery`].
     Controllers([Option<ControllerModel>; 2]),
-    /// Video frames were lost; the server should send an IDR. `frame` is the first number the
-    /// headset knows it missed.
+    /// Video frames were lost; the server should send an IDR. `frame` is the newest frame the
+    /// headset has seen (lost, or dropped waiting for the IDR). Sent for every such frame: the
+    /// server ignores those older than an IDR it has already sent or is about to send.
     VideoLoss {
         frame: u32,
     },
