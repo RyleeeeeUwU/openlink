@@ -1,6 +1,6 @@
 //! The desktop window.
 
-use crate::config::{CodecPreference, ConnectionMode, Settings};
+use crate::config::{CodecPreference, ConnectionMode, HotspotBand, Settings};
 use crate::session::{Status, UsbLink};
 use crate::stats_window::StatsWindow;
 use eframe::egui;
@@ -224,8 +224,11 @@ impl App {
                         Some(UsbLink::Adb) => "USB cable (ADB, developer mode)".to_string(),
                         None => "USB cable".to_string(),
                     }),
+                    Some(h) if st.hotspot.running && st.hotspot.subnet.is_some_and(|s| s.contains(h.addr.ip())) => {
+                        Some(format!("OpenLink hotspot ({})", h.addr.ip()))
+                    }
                     Some(h) => Some(format!("Wi-Fi ({})", h.addr.ip())),
-                    None => st.usb.clone(),
+                    None => st.usb.clone().or_else(|| st.hotspot.state.as_ref().map(|s| format!("Hotspot {s}"))),
                 };
                 if let Some(c) = connection {
                     ui.label("Connection");
@@ -275,9 +278,9 @@ impl App {
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        let (audio, headset) = {
+        let (audio, headset, hotspot) = {
             let st = self.status.lock().unwrap();
-            (st.audio.clone(), st.headset.as_ref().map(|h| h.info.clone()))
+            (st.audio.clone(), st.headset.as_ref().map(|h| h.info.clone()), st.hotspot.clone())
         };
         self.meters.update(audio.levels.take());
         // The refresh rate is saved as soon as it is picked, here or in SteamVR, so the draft
@@ -477,6 +480,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.radio_value(&mut d.connection, ConnectionMode::WiFi, "Wi-Fi");
             ui.radio_value(&mut d.connection, ConnectionMode::Usb, "USB cable");
+            ui.radio_value(&mut d.connection, ConnectionMode::Hotspot, "PC hotspot");
         });
         if d.connection == ConnectionMode::Usb {
             ui.label(
@@ -484,6 +488,9 @@ impl App {
                  headset asks once for permission) or, in developer mode, through adb. Headsets \
                  on Wi-Fi are ignored. Applies on Save.",
             );
+        }
+        if d.connection == ConnectionMode::Hotspot {
+            hotspot_ui(ui, d, &hotspot, &mut self.save_error, &self.settings);
         }
 
         ui.add_space(12.0);
@@ -528,6 +535,85 @@ impl eframe::App for App {
         let fast = status.audio.speakers || status.audio.microphone;
         ctx.request_repaint_after(Duration::from_millis(if fast { 33 } else { 250 }));
     }
+}
+
+/// Hotspot mode's settings, and what to do on the headset.
+fn hotspot_ui(
+    ui: &mut egui::Ui,
+    d: &mut Settings,
+    hotspot: &crate::hotspot::HotspotStatus,
+    save_error: &mut Option<String>,
+    settings: &Mutex<Settings>,
+) {
+    ui.label(
+        "Wireless, without a router: the PC hosts a Wi-Fi network of its own on one of its \
+         wireless cards, and the headset streams over it directly. Headsets on other networks \
+         are ignored. The hotspot runs while this mode is saved and OpenLink is open. Applies \
+         on Save.",
+    );
+    egui::Grid::new("hotspot").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+        ui.label("Band");
+        ui.horizontal(|ui| {
+            for band in [HotspotBand::FiveGHz, HotspotBand::SixGHz] {
+                let supported = crate::hotspot::band_supported(band);
+                ui.add_enabled_ui(supported, |ui| ui.radio_value(&mut d.hotspot_band, band, band.label()))
+                    .response
+                    .on_disabled_hover_text("NetworkManager cannot host a 6 GHz hotspot.");
+            }
+        })
+        .response
+        .on_hover_text(
+            "5 GHz works with every Quest. 6 GHz (Wi-Fi 6E) is the quietest band, but needs a 6E \
+             card in the PC and a Quest 3 or 3S, and reaches less far through walls. If the card \
+             is also connected to a router, it may only host on the router's band.",
+        );
+        ui.end_row();
+
+        ui.label("Wireless card");
+        let selected = hotspot
+            .adapters
+            .iter()
+            .find(|a| a.id == d.hotspot_adapter)
+            .or(if d.hotspot_adapter.is_empty() { hotspot.adapters.first() } else { None })
+            .map_or_else(
+                || {
+                    if hotspot.adapters.is_empty() { "no wireless card found" } else { "not found (uses the first)" }
+                        .to_string()
+                },
+                |a| a.name.clone(),
+            );
+        egui::ComboBox::from_id_salt("hotspot_adapter").selected_text(selected).width(320.0).show_ui(ui, |ui| {
+            for a in &hotspot.adapters {
+                ui.selectable_value(&mut d.hotspot_adapter, a.id.clone(), &a.name);
+            }
+        });
+        ui.end_row();
+
+        ui.label("Network");
+        ui.label(egui::RichText::new(crate::hotspot::SSID).monospace().strong());
+        ui.end_row();
+
+        ui.label("Password");
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&d.hotspot_password).monospace().strong().size(16.0));
+            if ui
+                .small_button("New password")
+                .on_hover_text("Makes a new one, saved at once; the headset then has to join again with it.")
+                .clicked()
+            {
+                d.hotspot_password = crate::config::new_hotspot_password();
+                let mut s = settings.lock().unwrap();
+                s.hotspot_password = d.hotspot_password.clone();
+                *save_error = s.save().err().map(|e| format!("could not save settings: {e}"));
+            }
+        });
+        ui.end_row();
+    });
+    ui.weak(
+        "On the headset, once: Settings > Wi-Fi, choose \"OpenLink streaming\" and type the \
+         password above (no developer mode needed). It remembers the network; then start \
+         OpenLink on the headset as usual.",
+    );
 }
 
 fn dot(ui: &mut egui::Ui, ok: bool, text: &str) {

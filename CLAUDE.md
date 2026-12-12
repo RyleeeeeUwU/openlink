@@ -35,6 +35,7 @@ adb logcat -s OpenLink
   `openlink --convert-selftest SRC.rgba 5710x6172 3172x3428 out.gray` runs the downscale alone
   (compare with `ffmpeg ... scale=...:flags=lanczos` for sharpness; 3172x3428 is a Quest 3's
   SteamVR 100% and full-resolution stream size, so that source size gives the 1:1 case).
+  `openlink --hotspot-selftest [5|6] [SECONDS]` starts the PC hotspot alone and stops it again.
 - Quest debug properties (`adb shell setprop …`): `debug.openlink.server <ip>` (skip LAN discovery),
   `debug.openlink.freeze 1`, `debug.openlink.swap_eyes 1`,
   `debug.openlink.layer_filter none|sharpen|quality-sharpen|supersample|quality-supersample`
@@ -123,6 +124,12 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   `server/src/usb.rs` relays both into the session from loopback, so the session sees a loopback
   headset and ignores LAN ones in this mode. `mock-headset --usb-network IFINDEX` / `--usb`
   test them without a headset.
+- **PC hotspot** ("PC hotspot" setting, `server/src/hotspot/`): the PC hosts "OpenLink
+  streaming" on a chosen card and band (Windows Mobile Hotspot via WinRT
+  `NetworkOperatorTetheringManager`; Linux `nmcli` AP, 5 GHz only). The headset joins it from its
+  own Wi-Fi settings and discovers the PC as on any LAN; the session ignores other networks in
+  this mode. The hotspot must never outlive the app: dropped after the window, Ctrl+C/signal
+  handlers, and a marker file for crash cleanup.
 - **Headset client** (`openlink-client`) is platform-independent: the `TrackingSource` trait is the
   seam between the OpenXR implementation (`openlink-quest/src/tracking.rs`) and `mock-headset`,
   which exercises the whole PC side without a headset.

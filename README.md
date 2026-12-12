@@ -36,6 +36,7 @@ headset-side rows only differ where the PC side does.
 | Audio and video streaming | ✅ Done (Steam virtual audio) | ✅ Done |
 | Wi-Fi streaming | ✅ Done | ✅ Done |
 | Wired streaming (USB) | ✅ USB NCM + Fallback ADB | ❔ Untested (same code) |
+| PC hotspot (wireless, no router) | ✅ Done (5 GHz; 6 GHz where the card allows) | ❔ Untested (NetworkManager, 5 GHz only) |
 | SteamVR dashboard | 🟡 Feels wobbly at times | ❌ Currently a hot mess |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
 | High performance | ✅ High encoding performance | ✅ Unbelievable encoding performance |
@@ -63,6 +64,9 @@ What the rows mean:
   cable, and only over it: as a USB network link (Horizon OS's USB networking, no developer
   mode), or through `adb` on headsets in developer mode. See
   [Wi-Fi and USB cable](#wi-fi-and-usb-cable).
+- **PC hotspot:** the "PC hotspot" setting has the PC host a Wi-Fi network of its own,
+  "OpenLink streaming", on one of its wireless cards (5 or 6 GHz), and the headset streams over
+  it with no router in between. See [PC hotspot](#pc-hotspot).
 - **SteamVR throttling behavior:** the behavior chosen in SteamVR's per-app settings is applied
   to the stream.
 - **High performance:** measured on an RX 6800 under Windows: convert 1–1.6 ms and encode
@@ -163,6 +167,31 @@ Wi-Fi are ignored.
   out well below the default 200 Mbit/s either way.
 - Once the headset app has connected over Wi-Fi it stays there until it restarts; restart it
   after switching to the cable.
+
+## PC hotspot
+
+Pick "PC hotspot" in the desktop app, choose the band (5 or 6 GHz) and the wireless card, and
+save. The PC starts a Wi-Fi network called "OpenLink streaming"; its password is shown in the
+window. On the headset, once: Settings > Wi-Fi, choose "OpenLink streaming" and type the
+password (no developer mode needed). The headset remembers it, so afterwards it only has to be
+on that network when the OpenLink app starts. The PC shares its own connection over the
+hotspot, so the headset keeps internet access.
+
+- The hotspot runs only while this mode is saved and the desktop app is open: it stops when
+  the mode changes or the app exits (also on Ctrl+C), and one left behind by a crash is
+  stopped the next time the app starts. Headsets on other networks are ignored in this mode.
+- **Windows** uses the Mobile Hotspot (Wi-Fi Direct), which needs the PC connected to some
+  network to share (Ethernet or Wi-Fi). On Windows 11 24H2 and later the hotspot's settings
+  apply to OpenLink's session only; on earlier versions OpenLink sets the Mobile Hotspot's
+  saved settings while it runs and puts the old ones back after. Windows' "turn off after 5
+  minutes without devices" is disabled while it runs.
+- A card that is also connected to a router can usually host only on the router's band and
+  channel; Windows then refuses the other band (an Intel AX211 on a 5 GHz router refuses 6 GHz).
+  A second card (a USB Wi-Fi adapter) or a wired PC avoids that. 6 GHz needs a Wi-Fi 6E card
+  and driver that can host on it, and a Quest 3 or 3S.
+- **Linux** uses NetworkManager (`nmcli`), 5 GHz only: NetworkManager cannot pick the 6 GHz band.
+- `openlink --hotspot-selftest [5|6] [SECONDS]` starts the hotspot with the saved card and
+  password, logs its network and stops it again, without changing the saved mode.
 
 ## Layout
 

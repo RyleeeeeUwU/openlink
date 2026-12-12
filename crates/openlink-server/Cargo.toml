@@ -26,6 +26,11 @@ pipewire = { version = "0.10", features = ["v0_3_49"] }
 [target.'cfg(windows)'.dependencies]
 ash = "0.38"
 windows = { version = "0.62", features = [
+    "Devices_WiFi",
+    "Foundation",
+    "Foundation_Collections",
+    "Networking_Connectivity",
+    "Networking_NetworkOperators",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

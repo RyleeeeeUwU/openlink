@@ -53,6 +53,8 @@ pub struct Status {
     pub usb: Option<String>,
     /// How a headset on the cable is connected, while one is.
     pub usb_link: Option<UsbLink>,
+    /// Hotspot mode's state and the wireless cards it can use.
+    pub hotspot: crate::hotspot::HotspotStatus,
     /// Figures for the statistics window.
     pub stats: Arc<Mutex<Stats>>,
 }
@@ -568,7 +570,13 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
         // USB cable mode is wired only: the cable's tunnel reaches this socket from loopback
         // (`usb.rs`), so a headset anywhere else is on Wi-Fi and gets no answer, not even to
         // its discovery broadcasts; one already connected times out.
-        if !from.ip().is_loopback() && shared.settings.lock().unwrap().connection == ConnectionMode::Usb {
+        let mode = shared.settings.lock().unwrap().connection;
+        if !from.ip().is_loopback() && mode == ConnectionMode::Usb {
+            continue;
+        }
+        // Hotspot mode, likewise, only takes headsets on the PC's own hotspot (`hotspot`): one
+        // still on the home network gets no answer rather than streaming through the router.
+        if mode == ConnectionMode::Hotspot && !shared.status.lock().unwrap().hotspot.accepts(from.ip()) {
             continue;
         }
         if let Some(p) = audio::parse(&buf[..n]) {

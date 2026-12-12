@@ -18,6 +18,29 @@ pub enum ConnectionMode {
     /// USB cable only: the headset link tunnelled over `adb reverse` (`usb.rs`); headsets on
     /// the LAN are ignored. Applies at once.
     Usb,
+    /// A dedicated Wi-Fi network the PC hosts on one of its own wireless cards (`hotspot`):
+    /// the headset joins "OpenLink streaming" and streams to the PC directly, with no router
+    /// in between; headsets on other networks are ignored. The hotspot runs only while this
+    /// mode is selected and OpenLink is open. Applies on Save.
+    Hotspot,
+}
+
+/// The band the hotspot runs on. Only 5 and 6 GHz: 2.4 GHz has neither the width nor the
+/// quiet for a stream of hundreds of megabits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HotspotBand {
+    FiveGHz,
+    /// Wi-Fi 6E: needs a 6E card in the PC (and a Quest 3 or 3S); WPA3 only, by the standard.
+    SixGHz,
+}
+
+impl HotspotBand {
+    pub fn label(self) -> &'static str {
+        match self {
+            HotspotBand::FiveGHz => "5 GHz",
+            HotspotBand::SixGHz => "6 GHz",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +78,16 @@ pub struct Settings {
     /// cable such as VB-CABLE's "CABLE Input", whose other end applications record from. Empty,
     /// or naming no device that exists, means Steam Streaming Microphone.
     pub microphone_device: String,
+    /// Hotspot mode: the band the PC's hotspot uses.
+    pub hotspot_band: HotspotBand,
+    /// Hotspot mode: the wireless card that hosts it, by the id [`crate::hotspot::adapters`]
+    /// gives (Windows: the adapter's GUID; Linux: the interface name). Empty, or naming no
+    /// card that exists, means the first one.
+    pub hotspot_adapter: String,
+    /// Hotspot mode: the network's password, shown in the window so it can be typed on the
+    /// headset. Made once (see [`Settings::load`]) and kept, so the headset remembers the
+    /// network.
+    pub hotspot_password: String,
 }
 
 impl Default for Settings {
@@ -75,6 +108,9 @@ impl Default for Settings {
             speakers: true,
             microphone: true,
             microphone_device: String::new(),
+            hotspot_band: HotspotBand::FiveGHz,
+            hotspot_adapter: String::new(),
+            hotspot_password: String::new(),
         }
     }
 }
@@ -85,6 +121,19 @@ impl Settings {
     }
 
     pub fn load() -> Self {
+        let mut s = Self::load_file();
+        // The hotspot's password is made on first use and saved at once, so it stays the same
+        // from then on (the headset remembers the network with it).
+        if s.hotspot_password.len() < 8 {
+            s.hotspot_password = new_hotspot_password();
+            if let Err(e) = s.save() {
+                log::warn!("cannot save the new hotspot password: {e}");
+            }
+        }
+        s
+    }
+
+    fn load_file() -> Self {
         Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| {
@@ -114,5 +163,36 @@ impl Settings {
             p,
             serde_json::to_string_pretty(self).expect("settings serialise"),
         )
+    }
+}
+
+/// A password that is easy to read off the window and type on the headset's keyboard: ten
+/// lowercase letters and digits, without the look-alikes (0/o, 1/l/i). About 51 bits, plenty
+/// for a network that exists only while OpenLink runs.
+pub fn new_hotspot_password() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    // `RandomState` is keyed from the operating system's random number generator; hashing the
+    // time and a counter through fresh instances turns that into a random stream without a
+    // dependency for it.
+    (0..10)
+        .map(|i| {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u32(i);
+            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+            ALPHABET[(h.finish() % ALPHABET.len() as u64) as usize] as char
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hotspot_password_is_wpa_sized_and_varies() {
+        let a = super::new_hotspot_password();
+        let b = super::new_hotspot_password();
+        assert_eq!(a.len(), 10);
+        assert!(a.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        assert_ne!(a, b);
     }
 }

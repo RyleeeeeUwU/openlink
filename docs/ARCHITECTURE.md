@@ -406,6 +406,35 @@ client ──UDP loopback── headset relay ══TCP (adb reverse, port 9757)
 `mock-headset --usb-network IFINDEX` stands in for the NCM path on any interface with an IPv6
 link-local address (multicast loops back), and `mock-headset --usb` for the ADB path minus adb.
 
+## PC hotspot
+
+The third connection mode makes the PC the access point (`server/src/hotspot/`): a network of
+its own, "OpenLink streaming", on one of the PC's wireless cards, so the stream crosses a single
+radio hop with no router and no other traffic on the channel. Nothing changes in the protocol
+or the headset app: the headset joins the network from Horizon OS's Wi-Fi settings (once; it is
+remembered) and finds the PC with the usual broadcast discovery. A native app could only join
+it itself through `WifiNetworkSpecifier`, which needs the password on the headset first.
+
+- **Windows**: the Mobile Hotspot (`NetworkOperatorTetheringManager`), which runs on Wi-Fi
+  Direct, so the card's driver needs no "hosted network" support. A manager is made for a
+  connection profile, the network it shares (Windows requires one); the card is chosen as the
+  manager's target adapter. Windows 11 24H2's per-session configuration sets SSID, password,
+  band, WPA2 (5 GHz, every Quest) or WPA3 (6 GHz, required there) and "tethering over station"
+  without touching the user's saved hotspot settings; earlier versions overwrite those and
+  restore them on stop. Windows hands out 192.168.137.0/24 by default; the server reads the
+  network from the "Wi-Fi Direct Virtual Adapter" that comes up. Windows' no-clients timeout
+  (5 minutes) is disabled while it runs.
+- **Linux**: a NetworkManager AP connection with `ipv4.method shared` (10.42.0.0/24 by
+  default), created on start and deleted on stop. NetworkManager's band setting has no 6 GHz.
+- **Only the hotspot's headsets**: like USB mode, the session drops datagrams from other
+  networks (loopback stays allowed for `mock-headset`), so a headset still on the home network
+  does not quietly stream through the router.
+- **Never left running**: the service stops the hotspot when the mode changes, when the app
+  closes (the service is dropped after the window), and on Ctrl+C or SIGINT/SIGTERM (a console
+  control handler on Windows, a signal handler on Linux). A marker file in the config dir holds
+  what is needed to undo it (on older Windows, the replaced settings), so a crash's hotspot is
+  stopped at the next start.
+
 ## Open questions
 
 - **Angular velocity frame.** Resolved: **local**. The OpenVR headers do not say whether

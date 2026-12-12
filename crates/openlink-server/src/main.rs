@@ -16,6 +16,7 @@ mod audio;
 mod config;
 mod encoder;
 mod gui;
+mod hotspot;
 mod logbuf;
 mod session;
 mod stats;
@@ -57,6 +58,13 @@ fn main() {
         }
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--hotspot-selftest") {
+        if let Err(e) = hotspot::selftest(&args[i + 1..]) {
+            log::error!("hotspot selftest: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let settings = Arc::new(Mutex::new(Settings::load()));
     let status = Arc::new(Mutex::new(Status::default()));
 
@@ -92,6 +100,10 @@ fn main() {
         .map_err(|e| log::error!("cannot start the USB service: {e}"))
         .ok();
 
+    let hotspot = hotspot::HotspotService::start(status.clone(), settings.clone())
+        .map_err(|e| log::error!("cannot start the hotspot service: {e}"))
+        .ok();
+
     let _audio = session.as_ref().and_then(|s| s.link().ok()).and_then(|link| {
         audio::AudioService::start(link, settings.clone()).map_err(|e| log::error!("cannot start audio: {e}")).ok()
     });
@@ -108,6 +120,8 @@ fn main() {
     if let Err(e) = gui::run(status, settings) {
         log::error!("GUI failed: {e}");
     }
+    // The window is closed: OpenLink's hotspot goes with it.
+    drop(hotspot);
     drop(session);
 }
 
