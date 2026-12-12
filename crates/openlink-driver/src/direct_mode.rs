@@ -385,8 +385,6 @@ fn send_frame(
         return;
     }
     let frame_id = c.next_frame_id;
-    let from_compositor =
-        c.sets.iter().any(|s| s.compositor && s.textures.iter().any(|t| t.handle == base[0].hTexture));
     let eye = |e: &SubmitLayerPerEye_t| vipc::EyeLayer {
         texture: e.hTexture,
         bounds: [e.bounds.uMin, e.bounds.vMin, e.bounds.uMax, e.bounds.vMax],
@@ -395,13 +393,14 @@ fn send_frame(
         frame_id,
         eyes: [eye(&base[0]), eye(&base[1])],
         overlay: overlay.map(|o| [eye(&o[0]), eye(&o[1])]),
-        // The compositor's own layer reports the pose one frame stale; an application's layer
-        // reports the pose it really rendered with (both measured against the mock headset).
-        hmd_pose: if from_compositor {
-            crate::render_pose::correct(&base[0].mHmdPose, VSYNC_PERIOD_NS.load(Ordering::Acquire))
-        } else {
-            base[0].mHmdPose
-        },
+        // Each layer reports the pose it was rendered with, SteamVR's own too. Measured with the
+        // mock headset's yaw (SteamVR 2.19.7, RTX 4060 on Linux): SteamVR's layer, the dashboard
+        // in the void or over a dimmed game, moved with its reported pose to within 0.7 ms.
+        // Labelling it with the pose one frame later instead, as the first headset sessions in
+        // November had measured it needed, put it 11 ms (one frame) off: it swam with head
+        // motion, as reported on Windows as well. (Over a focused game, SteamVR's layer holds
+        // only overlays, reports the game's pose and is blended into the game's frame.)
+        hmd_pose: base[0].mHmdPose,
         present_ns: vsync_ns,
     };
     // Windows: the server's reads wait for the compositor's writes through a fence signalled

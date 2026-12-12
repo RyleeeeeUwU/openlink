@@ -88,12 +88,16 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
 - **Video (Linux)**: the HMD is an `IVRDriverDirectModeComponent`. The driver allocates the
   compositor's textures as GBM dmabufs and passes the fds to the server over an abstract-namespace
   SEQPACKET socket (`video_ipc`); the server imports them into Vulkan, converts to NV12 and encodes
-  H.265 with Vulkan Video, zero-copy. Each frame carries the pose it was rendered with
-  (`render_pose.rs` corrects SteamVR's one-frame-stale compositor pose) and the Quest reprojects
-  from it. The headset reports display timing back so the server paces SteamVR's vsync and
+  H.265 with Vulkan Video, zero-copy. Each frame carries the pose it was rendered with (its
+  layer's `mHmdPose`, SteamVR's own layer included: measured exact with `mock-headset
+  --poses-out`; an old one-frame "staleness" correction made the dashboard swim) and the Quest
+  reprojects from it. The headset reports display timing back so the server paces SteamVR's vsync and
   photon latency to it. Driver and server pick the same GPU (`openlink_protocol::gpu`: H.265
   encode, discrete first; `OPENLINK_RENDER_NODE` overrides) and the driver points SteamVR at it
-  with `Prop_GraphicsAdapterLuid_Uint64` (first 8 bytes of the Vulkan `deviceUUID`). On NVIDIA,
+  with `Prop_GraphicsAdapterLuid_Uint64` (first 8 bytes of the Vulkan `deviceUUID`). The
+  dashboard's and overlays' clients (`steamwebhelper`, `vrwebhelper`) inherit Steam's
+  environment, not vrserver's: on a hybrid laptop Steam itself must run its OpenGL and Vulkan
+  on that GPU or the dashboard is invisible (`server/src/steamvr_gpu.rs` detects it). On NVIDIA,
   applications' images arrive as opaque Vulkan fds, not dmabufs (`import.rs` checks which).
 - **Video (Windows)**: same component, but the driver creates D3D11 textures with legacy shared
   handles (`direct_mode/windows.rs`; Linux allocation is in `direct_mode/linux.rs`) and signals

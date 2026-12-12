@@ -272,7 +272,7 @@ impl App {
                     ui.end_row();
                 }
             });
-        for e in [&st.last_error, &st.audio.error].into_iter().flatten() {
+        for e in [&st.last_error, &st.audio.error, &st.steamvr_gpu].into_iter().flatten() {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
     }

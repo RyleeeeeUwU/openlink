@@ -194,6 +194,22 @@ first 8 bytes of each device's `VkPhysicalDeviceIDProperties::deviceUUID`, littl
 prints "HMD deviceUUID is ..." and "Found adapter LUID specified by HMD driver"). So no PRIME
 offload variables are needed in SteamVR's launch options.
 
+That covers the compositor, not the clients that draw SteamVR's dashboard and overlays: Steam's
+`steamwebhelper` (the dashboard panel) and SteamVR's `vrwebhelper`s draw web pages with OpenGL,
+and their OpenVR client copies each picture into a Vulkan image on a device of its own and
+signals the compositor's shared semaphores. Left alone, both APIs end up on the GPU that drives
+the desktop (Mesa's device-select layer lists it first), which on a laptop cannot import the
+dGPU's semaphores: `vrclient_<process>.txt` logs `vkImportSemaphoreFdKHR failed with error -13`,
+every `SetOverlayTexture` fails (`webhelper_vr.txt`), and the dashboard is invisible while the
+laser still hits it. NVIDIA's PRIME offload variables alone (OpenGL on NVIDIA) change nothing;
+moving only Vulkan (`MESA_VK_DEVICE_SELECT=10de:28a0!`) fails differently
+(`CVRSharedGLTexture::Init - failed to create shared Vulkan image`: OpenGL and Vulkan must share
+a GPU to share textures); both together make the dashboard render. These processes are not
+vrserver's children (`steamwebhelper` is Steam's, and `vrdashboard`, which starts the
+`vrwebhelper`s, comes with the SteamVR launch), so the driver cannot set their environment:
+Steam has to be started with it, and SteamVR then from Steam. The desktop app watches those logs
+for either failure from a running process and shows the command (`server/src/steamvr_gpu.rs`).
+
 **NVIDIA's Linux driver** (620.73, RTX 4060 Laptop GPU) differs from RADV in what SteamVR hands
 over:
 

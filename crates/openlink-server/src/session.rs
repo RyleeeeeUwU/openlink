@@ -57,6 +57,9 @@ pub struct Status {
     pub hotspot: crate::hotspot::HotspotStatus,
     /// Figures for the statistics window.
     pub stats: Arc<Mutex<Stats>>,
+    /// Linux: why SteamVR's dashboard is invisible and how to fix it, when a SteamVR client
+    /// renders on another GPU than SteamVR (`steamvr_gpu.rs`).
+    pub steamvr_gpu: Option<String>,
 }
 
 /// The two ways a headset streams over its USB cable (see `usb.rs`).

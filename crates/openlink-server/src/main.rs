@@ -21,6 +21,8 @@ mod logbuf;
 mod session;
 mod stats;
 mod stats_window;
+#[cfg(target_os = "linux")]
+mod steamvr_gpu;
 mod usb;
 #[cfg(any(target_os = "linux", windows))]
 mod video;
@@ -103,6 +105,9 @@ fn main() {
     let hotspot = hotspot::HotspotService::start(status.clone(), settings.clone())
         .map_err(|e| log::error!("cannot start the hotspot service: {e}"))
         .ok();
+
+    #[cfg(target_os = "linux")]
+    steamvr_gpu::start(status.clone());
 
     let _audio = session.as_ref().and_then(|s| s.link().ok()).and_then(|link| {
         audio::AudioService::start(link, settings.clone()).map_err(|e| log::error!("cannot start audio: {e}")).ok()

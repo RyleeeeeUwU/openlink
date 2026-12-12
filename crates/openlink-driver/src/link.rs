@@ -187,17 +187,15 @@ fn handle(msg: ToDriver, last_tracking: &mut Option<Instant>, presence: &mut [Pr
             // seen rendering an eye from it anyway. Keep the last good head pose instead.
             if hmd_id != k_unTrackedDeviceIndexInvalid && sample.hmd.flags.is_valid() {
                 // The head's velocity is reported scaled right down, so SteamVR practically does
-                // not extrapolate it: SteamVR samples the head pose more than once per frame
-                // (the pose it reports for a frame is not the one it rendered with), and with
-                // real velocities each new sample re-predicts and the two drift apart frame to
-                // frame, which the headset sees as world jitter. The headset predicts the head
+                // not extrapolate it: SteamVR samples the head pose more than once per frame,
+                // and with real velocities each new sample re-predicts and the two drift apart
+                // frame to frame, which the headset sees as world jitter. The headset predicts the head
                 // itself and its reprojection corrects the rest.
                 // Not zero: with zero velocity and a fast-moving pose SteamVR kept putting the
                 // headset into standby (frames dropped to 0, then black) mid-game.
                 let mut st = to_driver_pose(&sample.hmd, None, sample.sample_time_ns, now, &s.prediction);
                 st.velocity *= HMD_VELOCITY_SCALE;
                 st.angular_velocity *= HMD_VELOCITY_SCALE;
-                crate::render_pose::record(now, st.position.as_vec3(), st.rotation.as_quat());
                 h.pose_updated(hmd_id, &to_ovr_pose(&st));
             }
 

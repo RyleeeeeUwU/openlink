@@ -18,6 +18,8 @@ pub struct Gpu {
     pub name: String,
     /// PCI vendor ID.
     pub vendor_id: u32,
+    /// PCI device ID.
+    pub device_id: u32,
     /// `st_rdev` of the render node.
     pub render_node: u64,
     /// The render node's path, e.g. `/dev/dri/renderD129`.
@@ -80,6 +82,7 @@ unsafe fn devices(instance: &ash::Instance) -> Result<Vec<Gpu>, String> {
         out.push(Gpu {
             name: props.device_name_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
             vendor_id: props.vendor_id,
+            device_id: props.device_id,
             render_node,
             path: render_node_path(render_node).unwrap_or_else(|| format!("/dev/dri/renderD{}", drm.render_minor)),
             steamvr_id: u64::from_le_bytes(uuid),
@@ -142,6 +145,7 @@ mod tests {
         Gpu {
             name: name.into(),
             vendor_id: 0,
+            device_id: 0,
             render_node: 0,
             path: String::new(),
             steamvr_id: 0,

@@ -37,14 +37,14 @@ headset-side rows only differ where the PC side does.
 | Wi-Fi streaming | ✅ Done | ✅ Done |
 | Wired streaming (USB) | ✅ USB NCM + Fallback ADB | ❔ Untested (same code) |
 | PC hotspot (wireless, no router) | ✅ Done (5 GHz; 6 GHz where the card allows) | ❌ Not working yet (hidden on Linux) |
-| SteamVR dashboard | 🟡 Feels wobbly at times | ❌ Currently a hot mess |
+| SteamVR dashboard | ❔ Wobble fix untested here (same code as Linux) | ✅ Done (laptops: Steam on the streaming GPU) |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
 | High performance | ✅ High encoding performance | ✅ Unbelievable encoding performance |
 | Guided GUI setup | 📋 Planned | 📋 Planned |
 | Better GUI | 🟡 Compact status, settings and a statistics window; settings layout still needs work | 🟡 Compact status, settings and a statistics window; settings layout still needs work |
 | Quest GUI | 📋 Planned | 📋 Planned |
 | AMD GPU support | ✅ Done | ✅ Done |
-| NVIDIA GPU support | ✅ Done | ❌ Currently not functional |
+| NVIDIA GPU support | ✅ Done | ✅ Done |
 | Battery status in SteamVR | ✅ Done | ✅ Done |
 | Quest boundary and floor in SteamVR | ✅ Done | ✅ Done (not yet run on Linux) |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
@@ -95,7 +95,12 @@ What the rows mean:
   and encode 5.4-7.2 ms, overlapped). On a laptop with an integrated GPU too, OpenLink picks
   the GPU that can encode (discrete first) and has SteamVR render there, with no PRIME
   variables in SteamVR's launch options (`OPENLINK_RENDER_NODE=/dev/dri/renderD129` in the
-  environment of Steam and the desktop app overrides the choice). Intel is not tested yet.
+  environment of Steam and the desktop app overrides the choice). SteamVR's dashboard and
+  overlays are drawn by Steam's own processes, which must use that GPU too or stay invisible:
+  start Steam with `__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia
+  __VK_LAYER_NV_optimus=NVIDIA_only MESA_VK_DEVICE_SELECT=10de:28a0! steam` (the IDs are the
+  GPU's, as `lspci -nn` shows them; the desktop app shows the exact command when it sees the
+  problem), then SteamVR from Steam. Intel is not tested yet.
 - **Headset model:** the headset and controllers are named as Meta's own driver (Link) names
   them, with the Quest status icons, so SteamVR and games see e.g. a Meta Quest 3 with Touch
   Plus controllers. The controllers are the ones actually in use (Touch, Touch Plus or Touch
@@ -125,8 +130,8 @@ What the rows mean:
   show the last two minutes, and the app's log is there too (on Windows the app no longer opens
   a terminal; started from one, it still logs to it).
 
-Known issue (Linux Only): SteamVR's own scene (the SteamVR void, or the dashboard open over a game) jitters
-with head motion, while games are smooth.
+On a laptop with two GPUs (Linux), Steam must run on the GPU OpenLink streams from, or SteamVR's
+dashboard and overlays are invisible; see GPU support above.
 
 Already working on both systems: tracking (head and controllers, predicted by SteamVR),
 buttons, haptics, the SteamVR dashboard and overlays, and foveated encoding. SteamVR's 100%
