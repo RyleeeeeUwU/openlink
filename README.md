@@ -146,6 +146,13 @@ than on Linux.
 After 1.0.0: H.264 and AV1 encoding, and automatic detection of the refresh rates and
 resolutions the headset supports. A Steam Frame or Pico client is not planned.
 
+## Beta archives
+
+`scripts/package.sh` (Linux) builds `dist/release/openlink-<version>-linux-x86_64.zip` and
+`openlink-<version>-quest.apk`; `scripts\package.ps1` (Windows) builds the Windows zip. Each zip
+holds the desktop app, the SteamVR driver, an install script that registers the driver from
+where the folder is unpacked, and a README for testers (`scripts/release/`); no source code.
+
 ## Reporting a problem
 
 Press **Gather logs** in the desktop app's status bar, make the problem happen, then press

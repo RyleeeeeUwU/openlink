@@ -24,6 +24,7 @@ cargo run --release -p openlink-client --bin mock-headset   # fake headset; see 
 # Quest (ANDROID_NDK_HOME=/opt/android-ndk)
 cargo ndk -t arm64-v8a -P 32 build -p openlink-quest        # type-check / build the Android lib
 scripts/build-quest.sh [--install]            # signed APK, optionally install + start over adb
+scripts/package.sh                            # beta archives in dist/release: Linux zip + Quest APK (no sources)
 adb logcat -s OpenLink
 ```
 
@@ -31,6 +32,9 @@ adb logcat -s OpenLink
 - Rerun `scripts/install-driver.sh` after any driver change **and after any `PROTOCOL_VERSION`
   bump**: the installed driver silently ignores messages of another version.
 - `scripts/build-quest.sh` only builds the Android lib; `target/release/openlink` can be stale.
+- Beta archives carry `scripts/release/` (tester install scripts and READMEs) and register the
+  driver from wherever they are unpacked. The Linux server defines a few libm functions itself
+  (`glibc_compat.rs`) so the Arch-built binary runs on glibc 2.34+; check `VERSION.txt`.
 - Server debug: `openlink --dump-video out.h265`, `openlink --encode-selftest 4128x2208 600 out.h265`.
   `openlink --convert-selftest SRC.rgba 5710x6172 3172x3428 out.gray` runs the downscale alone
   (compare with `ffmpeg ... scale=...:flags=lanczos` for sharpness; 3172x3428 is a Quest 3's
@@ -49,6 +53,7 @@ Windows (PowerShell; MSVC toolchain, Vulkan SDK for `glslc`, which `build.rs` al
 ```powershell
 scripts\install-driver.ps1                    # build + register the driver (SteamVR must be closed); -Remove unregisters
 scripts\build-quest.ps1 [-Install]            # signed APK (SDK in ANDROID_HOME or %LOCALAPPDATA%\Android\Sdk)
+scripts\package.ps1                           # beta archive in dist\release: Windows zip
 Start-Process steam://run/250820              # SteamVR
 cargo check --target x86_64-unknown-linux-gnu -p openlink-protocol -p openlink-driver -p openlink-client   # Linux type-check
 ```

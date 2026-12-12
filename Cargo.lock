@@ -2031,6 +2031,7 @@ dependencies = [
  "eframe",
  "env_logger",
  "libc",
+ "libm",
  "log",
  "openlink-protocol",
  "pipewire",

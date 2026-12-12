@@ -17,6 +17,8 @@ mod abr;
 mod audio;
 mod config;
 mod encoder;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod glibc_compat;
 mod gui;
 mod hotspot;
 mod logbuf;
