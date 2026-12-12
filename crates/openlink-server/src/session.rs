@@ -35,6 +35,9 @@ const WELCOME_REPEAT: Duration = Duration::from_millis(500);
 /// How often the saved settings are checked for a change to a connected headset's stream, so
 /// a refresh rate picked in the desktop app or SteamVR applies at once.
 const SETTINGS_POLL: Duration = Duration::from_millis(100);
+/// How often the headset is reminded that logs are being gathered
+/// ([`ServerMessage::LogCapture`]; it stops after `LOG_CAPTURE_TIMEOUT` without one).
+const LOG_CAPTURE_REPEAT: Duration = Duration::from_secs(1);
 /// Reserve the microphone buffer keeps against Wi-Fi jitter, on top of what the jitter needs.
 /// Much more than the game audio's: the headset's Wi-Fi uplink is burstier than its downlink
 /// (power saving holds its packets back for tens of milliseconds), and with 10 ms every such
@@ -502,6 +505,7 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
         }
     });
     let mut last_ping = Instant::now();
+    let (mut log_capture_sent, mut last_log_capture) = (false, Instant::now());
     let mut rate_window = (Instant::now(), 0u32);
     let mut latency = LatencyMeter::default();
     let stats = shared.status.lock().unwrap().stats.clone();
@@ -536,6 +540,14 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
                     addr,
                 );
                 last_ping = Instant::now();
+            }
+            // Logs being gathered (`logcapture`): ask the headset for its own every second, and
+            // say once when it is over (the headset also stops by itself without the repeats).
+            let wanted = crate::logcapture::headset_wanted();
+            if (wanted || log_capture_sent) && last_log_capture.elapsed() >= LOG_CAPTURE_REPEAT {
+                let _ = sock.send_to(&proto::encode(&ServerMessage::LogCapture { active: wanted }), addr);
+                log_capture_sent = wanted;
+                last_log_capture = Instant::now();
             }
             if let Some(info) = hello.as_ref().filter(|_| last_settings_poll.elapsed() >= SETTINGS_POLL) {
                 last_settings_poll = Instant::now();
@@ -758,6 +770,7 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
                     }
                 }
             }
+            HeadsetMessage::Log { stream, seq, text } => crate::logcapture::headset_log(stream, seq, &text),
             HeadsetMessage::Disconnect => {
                 log::info!("headset {from} disconnected");
                 disconnect(shared, &driver_sock, &mut clock);

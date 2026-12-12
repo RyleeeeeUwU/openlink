@@ -62,6 +62,16 @@ pub struct ClientState {
     pub video: video::ReassemblyStats,
     /// Complete frames dropped because the consumer of [`Client::video_frames`] fell behind.
     pub video_overflow: u64,
+    /// When the server last asked for the headset's log ([`ServerMessage::LogCapture`]).
+    pub log_capture: Option<Instant>,
+}
+
+impl ClientState {
+    /// Whether the desktop app is gathering logs and wants the headset's
+    /// ([`Client::log_sender`]).
+    pub fn log_capture_requested(&self) -> bool {
+        self.welcome.is_some() && self.log_capture.is_some_and(|t| t.elapsed() < proto::LOG_CAPTURE_TIMEOUT)
+    }
 }
 
 /// Frames waiting for the decoder. More than this and the oldest are of no use anyway.
@@ -157,9 +167,18 @@ impl Client {
                         Ok(ServerMessage::Haptics(p)) => {
                             let _ = tx.send(p);
                         }
+                        Ok(ServerMessage::LogCapture { active }) => {
+                            let mut st = rx_state.lock().unwrap();
+                            if active != st.log_capture.is_some() {
+                                log::info!("desktop app {} gathering logs", if active { "started" } else { "stopped" });
+                            }
+                            st.log_capture = active.then(Instant::now);
+                        }
                         Ok(ServerMessage::Disconnect) => {
                             log::info!("server closed the session");
-                            rx_state.lock().unwrap().welcome = None;
+                            let mut st = rx_state.lock().unwrap();
+                            st.welcome = None;
+                            st.log_capture = None;
                         }
                         Err(e) => log::debug!("bad datagram: {e}"),
                     }
@@ -201,6 +220,12 @@ impl Client {
     /// Complete, decodable video frames (starting at an IDR), oldest first. Can be taken once.
     pub fn video_frames(&mut self) -> Option<Receiver<video::Frame>> {
         self.video.take()
+    }
+
+    /// Sends the headset's own log to the desktop app while it gathers logs
+    /// ([`ClientState::log_capture_requested`]).
+    pub fn log_sender(&self) -> std::io::Result<LogSender> {
+        Ok(LogSender { sock: self.sock.clone_socket()?, seq: 0 })
     }
 
     /// For the render thread: reports when frames reach the display.
@@ -468,6 +493,49 @@ impl FrameReporter {
 }
 
 /// Sends microphone audio ([`audio::MIC_CHANNELS`] interleaved, [`audio::SAMPLE_RATE`]).
+/// See [`Client::log_sender`].
+pub struct LogSender {
+    sock: UdpSocket,
+    seq: u32,
+}
+
+impl LogSender {
+    /// Sends `text` (whole lines) in as many datagrams as it takes. Returns how many it sent,
+    /// so a caller with a backlog can pace itself.
+    pub fn send(&mut self, stream: proto::LogStream, text: &str) -> usize {
+        let mut sent = 0;
+        for chunk in log_chunks(text, proto::MAX_LOG_TEXT) {
+            let msg = HeadsetMessage::Log { stream, seq: self.seq, text: chunk.to_owned() };
+            self.seq = self.seq.wrapping_add(1);
+            let _ = self.sock.send(&proto::encode(&msg));
+            sent += 1;
+        }
+        sent
+    }
+}
+
+/// Splits `text` into pieces of at most `max` bytes, at line ends where it can and never
+/// inside a character.
+fn log_chunks(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let mut end = text.len().min(max);
+        if end < text.len() {
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if let Some(nl) = text[..end].rfind('\n') {
+                end = nl + 1;
+            }
+        }
+        let (chunk, rest) = text.split_at(end);
+        text = rest;
+        Some(chunk)
+    })
+}
+
 pub struct MicSender {
     sock: UdpSocket,
     packetizer: Packetizer,
@@ -479,5 +547,22 @@ impl MicSender {
         self.packetizer.push(samples, |d| {
             let _ = sock.send(d);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_chunks;
+
+    #[test]
+    fn log_chunks_split_at_lines_and_characters() {
+        let text = "aaaa\nbbbb\ncccc\n";
+        assert_eq!(log_chunks(text, 11).collect::<Vec<_>>(), ["aaaa\nbbbb\n", "cccc\n"]);
+        // A line longer than a chunk is cut, but never inside a character.
+        let long = "éééé";
+        let chunks: Vec<_> = log_chunks(long, 3).collect();
+        assert_eq!(chunks.concat(), long);
+        assert!(chunks.iter().all(|c| c.len() <= 3));
+        assert_eq!(log_chunks("", 10).count(), 0);
     }
 }

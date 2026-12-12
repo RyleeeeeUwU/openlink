@@ -406,11 +406,11 @@ fn open_tunnel(mut tcp: TcpStream) -> io::Result<Tunnel> {
 }
 
 /// The `adb` executable.
-struct Adb(PathBuf);
+pub(crate) struct Adb(PathBuf);
 
 impl Adb {
     /// `ADB`, then `adb` on PATH, then the platform-tools of the usual SDK locations.
-    fn find() -> Option<Self> {
+    pub(crate) fn find() -> Option<Self> {
         let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(p) = std::env::var_os("ADB") {
@@ -433,16 +433,10 @@ impl Adb {
         candidates.into_iter().map(Adb).find(|adb| adb.run(&["version"]).is_ok())
     }
 
-    fn run(&self, args: &[&str]) -> io::Result<String> {
-        let mut cmd = Command::new(&self.0);
-        cmd.args(args);
+    pub(crate) fn run(&self, args: &[&str]) -> io::Result<String> {
         // A console program started from the windowed app would flash a console window.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        let mut cmd = self.command();
+        cmd.args(args);
         let out = cmd.output()?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
         if out.status.success() {
@@ -450,6 +444,37 @@ impl Adb {
         } else {
             Err(io::Error::other(text.trim().to_owned()))
         }
+    }
+
+    /// A command running this `adb` (without its window on Windows), for output that should go
+    /// somewhere else than a string (`logcapture`).
+    pub(crate) fn command(&self) -> Command {
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut cmd = Command::new(&self.0);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+
+    /// Serial numbers of the devices ready for commands (connected and authorized).
+    pub(crate) fn ready_devices(&self) -> io::Result<Vec<String>> {
+        let devices = self.run(&["devices"])?;
+        Ok(devices
+            .lines()
+            .skip_while(|l| !l.starts_with("List of devices"))
+            .skip(1)
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                match (fields.next(), fields.next()) {
+                    (Some(serial), Some("device")) => Some(serial.to_owned()),
+                    _ => None,
+                }
+            })
+            .collect())
     }
 
     /// Forwards [`TUNNEL_PORT`] on every connected device to this PC; returns a status line.

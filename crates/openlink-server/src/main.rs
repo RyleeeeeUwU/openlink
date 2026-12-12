@@ -4,6 +4,8 @@
 //! `openlink --headless` runs the session without a window (for servers or debugging).
 //! While a headset is connected, its audio reaches the PC (see [`audio`]).
 //! `openlink --dump-video PATH` also writes every encoded frame to PATH as raw H.265.
+//! `openlink --headless --gather-logs SECONDS` gathers logs as the window's "Gather logs" does
+//! for that long, prints where the zip went and exits.
 //!
 //! On Windows it is a windowed program, so opening it does not also open a terminal; its log
 //! is in the statistics window. Started from a terminal, it writes its log there too.
@@ -18,6 +20,7 @@ mod encoder;
 mod gui;
 mod hotspot;
 mod logbuf;
+mod logcapture;
 mod session;
 mod stats;
 mod stats_window;
@@ -113,18 +116,34 @@ fn main() {
         audio::AudioService::start(link, settings.clone()).map_err(|e| log::error!("cannot start audio: {e}")).ok()
     });
 
+    let log_capture = logcapture::LogCapture::new(status.clone(), settings.clone());
     if headless {
         if session.is_none() {
             std::process::exit(1);
+        }
+        // `--gather-logs SECONDS`: the window's "Gather logs" for that long, then exit.
+        if let Some(i) = args.iter().position(|a| a == "--gather-logs") {
+            let secs = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(60);
+            log_capture.start();
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            match log_capture.finish_on_exit() {
+                Some(p) => println!("{}", p.display()),
+                None => std::process::exit(1),
+            }
+            drop(hotspot);
+            drop(session);
+            return;
         }
         loop {
             std::thread::park();
         }
     }
 
-    if let Err(e) = gui::run(status, settings) {
+    if let Err(e) = gui::run(status, settings, log_capture.clone()) {
         log::error!("GUI failed: {e}");
     }
+    // Logs being gathered when the window closed are packed, not lost.
+    log_capture.finish_on_exit();
     // The window is closed: OpenLink's hotspot goes with it.
     drop(hotspot);
     drop(session);

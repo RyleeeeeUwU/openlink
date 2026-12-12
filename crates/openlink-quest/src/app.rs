@@ -616,6 +616,10 @@ fn start_client(
                     return;
                 }
             }
+            match client.log_sender() {
+                Ok(sender) => crate::logcat::spawn(sender, client.state(), stop.clone()),
+                Err(err) => log::error!("cannot open a socket for the log: {err}"),
+            }
             decoder::spawn(client.video_frames().expect("video receiver"), client.state(), output);
             match client.microphone() {
                 Ok(mic) => crate::audio::spawn(app, client.speakers(), mic, client.state(), stop.clone()),

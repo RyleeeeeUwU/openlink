@@ -50,6 +50,7 @@ headset-side rows only differ where the PC side does.
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
 | Refresh rate picked live in SteamVR or the desktop app | ✅ Done | ✅ Done |
 | Statistics screen | ✅ Done | ✅ Done (not yet run on Linux) |
+| "Gather logs" for bug reports | ❔ Untested (type-checked only) | ✅ Done |
 
 What the rows mean:
 
@@ -144,6 +145,17 @@ than on Linux.
 
 After 1.0.0: H.264 and AV1 encoding, and automatic detection of the refresh rates and
 resolutions the headset supports. A Steam Frame or Pico client is not planned.
+
+## Reporting a problem
+
+Press **Gather logs** in the desktop app's status bar, make the problem happen, then press
+**Stop gathering logs**. Everything from in between is packed into
+`Downloads/openlink-logs-<date>.zip`: OpenLink's log (at debug level), its status once a
+second, SteamVR's and Steam's logs, the headset's log (sent over the stream; no developer mode
+needed, and with `adb` the whole headset's log too), crash dumps, system logs, and a description
+of the PC (GPUs and drivers, audio, network and Wi-Fi, processes). It can contain user,
+computer and network names and the Steam account name, so send it to the developers only.
+Without a window: `openlink --headless --gather-logs SECONDS`.
 
 ## Wi-Fi and USB cable
 

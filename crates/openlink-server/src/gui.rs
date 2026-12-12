@@ -1,6 +1,7 @@
 //! The desktop window.
 
 use crate::config::{CodecPreference, ConnectionMode, HotspotBand, Settings};
+use crate::logcapture::{LogCapture, Phase};
 use crate::session::{Status, UsbLink};
 use crate::stats_window::StatsWindow;
 use eframe::egui;
@@ -8,7 +9,7 @@ use openlink_protocol::Codec;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub fn run(status: Arc<Mutex<Status>>, settings: Arc<Mutex<Settings>>) -> eframe::Result {
+pub fn run(status: Arc<Mutex<Status>>, settings: Arc<Mutex<Settings>>, log_capture: LogCapture) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([560.0, 620.0])
@@ -27,6 +28,7 @@ pub fn run(status: Arc<Mutex<Status>>, settings: Arc<Mutex<Settings>>) -> eframe
                 save_error: None,
                 meters: Meters::default(),
                 stats_window: StatsWindow::default(),
+                log_capture,
                 #[cfg(windows)]
                 devices: AudioDevices::start(),
             }))
@@ -42,6 +44,7 @@ struct App {
     save_error: Option<String>,
     meters: Meters,
     stats_window: StatsWindow,
+    log_capture: LogCapture,
     #[cfg(windows)]
     devices: AudioDevices,
 }
@@ -199,8 +202,10 @@ impl App {
                 {
                     self.stats_window.open = !self.stats_window.open;
                 }
+                self.log_button(ui);
             });
         });
+        self.log_result(ui);
         egui::Grid::new("status")
             .num_columns(2)
             .spacing([24.0, 6.0])
@@ -274,6 +279,74 @@ impl App {
             });
         for e in [&st.last_error, &st.audio.error, &st.steamvr_gpu].into_iter().flatten() {
             ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+    }
+
+    /// "Gather logs" / "Stop gathering logs", for bug reports.
+    fn log_button(&self, ui: &mut egui::Ui) {
+        match self.log_capture.phase() {
+            Phase::Idle | Phase::Done(_) => {
+                if ui
+                    .button("Gather logs")
+                    .on_hover_text(
+                        "For a bug report: press, make the problem happen, press again. Everything                          from now until then (OpenLink's, SteamVR's, Steam's and the headset's logs,                          crash dumps, system logs, and a description of this PC: GPUs, drivers,                          audio, network) is packed into one zip file in your Downloads folder.\n\n\
+                         It can contain personal details (user and computer names, network names, \
+                         your Steam account name), so share it only with the developers.",
+                    )
+                    .clicked()
+                {
+                    self.log_capture.start();
+                }
+            }
+            Phase::Starting => {
+                ui.add_enabled(false, egui::Button::new("Starting…"));
+            }
+            Phase::Gathering { since } => {
+                let secs = since.elapsed().as_secs();
+                let text = egui::RichText::new(format!("⏺ Stop gathering logs ({}:{:02})", secs / 60, secs % 60))
+                    .color(egui::Color32::from_rgb(0xe5, 0x48, 0x4d));
+                if ui
+                    .button(text)
+                    .on_hover_text("Stops and packs everything gathered into a zip file (takes up to a minute)")
+                    .clicked()
+                {
+                    self.log_capture.stop();
+                }
+            }
+            Phase::Packing { .. } => {
+                ui.add_enabled(false, egui::Button::new("Packing logs…"));
+                ui.spinner();
+            }
+        }
+    }
+
+    /// Where the logs went, or what is being done to them.
+    fn log_result(&self, ui: &mut egui::Ui) {
+        match self.log_capture.phase() {
+            Phase::Packing { step } => {
+                ui.weak(format!("Packing logs: {step}…"));
+            }
+            Phase::Done(Ok(path)) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Logs saved to");
+                    ui.label(egui::RichText::new(path.display().to_string()).monospace());
+                    if ui.small_button("Show in folder").clicked() {
+                        crate::logcapture::show_in_folder(&path);
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        self.log_capture.dismiss();
+                    }
+                });
+            }
+            Phase::Done(Err(e)) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    if ui.small_button("Dismiss").clicked() {
+                        self.log_capture.dismiss();
+                    }
+                });
+            }
+            Phase::Idle | Phase::Starting | Phase::Gathering { .. } => {}
         }
     }
 

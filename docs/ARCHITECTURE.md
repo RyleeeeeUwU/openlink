@@ -392,6 +392,24 @@ stream from figures measured where that stage runs, gathered in `server/src/stat
   Subtracting the encoder's average time from the first stage instead gave nonsense: a frame's
   `present_ns` is the vsync it is presented *for*, up to a frame after the present itself.
 
+## Gathering logs
+
+"Gather logs" (`server/src/logcapture/`) collects what is needed to debug a tester's machine
+between two presses of the button, into a staging folder in the cache directory, zipped into
+Downloads at the end. While it runs, `logbuf` copies OpenLink's log to a file (OpenLink's
+`debug` lines included, whatever `RUST_LOG` says; other crates at `info`, as they are chatty
+below), the status is written once a second, and crash dumps are copied as they appear (Steam
+may upload and delete them). The headset sends its own log: testers rarely have developer
+mode, so the server repeats `ServerMessage::LogCapture` every second and the Quest app runs
+`logcat` itself (`quest/src/logcat.rs`; an app sees its own process's lines, which include the
+OpenXR runtime's, the decoder's and AAudio's) and sends it back in `HeadsetMessage::Log`
+pieces, numbered so lost datagrams show as gaps; it stops by itself five seconds after the
+repeats stop. With `adb` and a headset on USB debugging, the whole device's `logcat` and some
+`dumpsys` output are added. On stop: SteamVR's logs whole (they start over with each SteamVR
+run, and how it started matters), Steam's from where they stood (they only grow), the journal
+or event logs over the same time, settings, and a description of the machine from whatever
+tools it has (missing ones are skipped). Closing the window mid-capture still packs it.
+
 ## Audio
 
 Both directions share the headset socket (`openlink_protocol::audio`): game audio stereo

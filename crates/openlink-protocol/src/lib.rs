@@ -32,7 +32,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: [u8; 4] = *b"OLNK";
 /// Bumped on any incompatible change to a message below.
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 18;
 
 /// [`HeadsetInfo::high_refresh_rates`] by model name, for the headset to probe before it has a
 /// `HeadsetInfo`.
@@ -529,8 +529,33 @@ pub enum HeadsetMessage {
     /// The boundary, sent every few seconds like [`HeadsetMessage::Battery`] and at once when it
     /// changes (a recentre moves it). Never sent by a headset without one.
     PlayArea(PlayArea),
+    /// A piece of the headset's own log, sent while the desktop app gathers logs
+    /// ([`ServerMessage::LogCapture`]). `seq` counts every piece of the capture, so the server
+    /// can tell where lost datagrams left a gap; `text` is whole lines, at most
+    /// [`MAX_LOG_TEXT`] bytes.
+    Log {
+        stream: LogStream,
+        seq: u32,
+        text: String,
+    },
     Disconnect,
 }
+
+/// Which of the headset's logs a [`HeadsetMessage::Log`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogStream {
+    /// `logcat` of the OpenLink app's process (an app only sees its own): OpenLink itself and
+    /// the system libraries in it (OpenXR runtime, decoder, AAudio).
+    Logcat,
+    /// The headset's system properties (`getprop`): model, Horizon OS build and so on.
+    Properties,
+}
+
+/// Largest `text` of a [`HeadsetMessage::Log`], so the datagram stays under [`MAX_DATAGRAM`].
+pub const MAX_LOG_TEXT: usize = 1200;
+/// The headset stops sending its log if the server has not repeated
+/// [`ServerMessage::LogCapture`] for this long (the desktop app was closed mid-capture).
+pub const LOG_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Cumulative video counters of the headset's current session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,6 +584,11 @@ pub enum ServerMessage {
         t0: i64,
     },
     Haptics(HapticPulse),
+    /// The desktop app is gathering logs for a bug report: while `active`, repeated every
+    /// second, the headset streams its own log back ([`HeadsetMessage::Log`]).
+    LogCapture {
+        active: bool,
+    },
     Disconnect,
 }
 
