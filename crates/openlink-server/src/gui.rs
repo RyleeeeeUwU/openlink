@@ -480,7 +480,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.radio_value(&mut d.connection, ConnectionMode::WiFi, "Wi-Fi");
             ui.radio_value(&mut d.connection, ConnectionMode::Usb, "USB cable");
-            ui.radio_value(&mut d.connection, ConnectionMode::Hotspot, "PC hotspot");
+            if crate::hotspot::SUPPORTED {
+                ui.radio_value(&mut d.connection, ConnectionMode::Hotspot, "PC hotspot");
+            }
         });
         if d.connection == ConnectionMode::Usb {
             ui.label(

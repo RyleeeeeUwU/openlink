@@ -21,7 +21,8 @@ pub enum ConnectionMode {
     /// A dedicated Wi-Fi network the PC hosts on one of its own wireless cards (`hotspot`):
     /// the headset joins "OpenLink streaming" and streams to the PC directly, with no router
     /// in between; headsets on other networks are ignored. The hotspot runs only while this
-    /// mode is selected and OpenLink is open. Applies on Save.
+    /// mode is selected and OpenLink is open. Applies on Save. Windows only for now
+    /// ([`crate::hotspot::SUPPORTED`]).
     Hotspot,
 }
 
@@ -148,6 +149,11 @@ impl Settings {
                     if !crate::encoder::CODECS.contains(&c) {
                         s.codec = CodecPreference::Auto;
                     }
+                }
+                // Hotspot mode saved where it is not offered (Linux, for now) would ignore
+                // every headset, with no way in the window to switch it back.
+                if s.connection == ConnectionMode::Hotspot && !crate::hotspot::SUPPORTED {
+                    s.connection = ConnectionMode::WiFi;
                 }
                 s
             })

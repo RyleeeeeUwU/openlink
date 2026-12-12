@@ -465,8 +465,11 @@ it itself through `WifiNetworkSpecifier`, which needs the password on the headse
   restore them on stop. Windows hands out 192.168.137.0/24 by default; the server reads the
   network from the "Wi-Fi Direct Virtual Adapter" that comes up. Windows' no-clients timeout
   (5 minutes) is disabled while it runs.
-- **Linux**: a NetworkManager AP connection with `ipv4.method shared` (10.42.0.0/24 by
-  default), created on start and deleted on stop. NetworkManager's band setting has no 6 GHz.
+- **Linux** (not working yet, so not offered: `hotspot::SUPPORTED` is false there, the option
+  is hidden and a saved hotspot mode loads as Wi-Fi): a NetworkManager AP connection with
+  `ipv4.method shared` (10.42.0.0/24 by default), created on start and deleted on stop.
+  NetworkManager's band setting has no 6 GHz. The backend stays built so a hotspot left by an
+  older version is still taken down at start.
 - **Only the hotspot's headsets**: like USB mode, the session drops datagrams from other
   networks (loopback stays allowed for `mock-headset`), so a headset still on the home network
   does not quietly stream through the router.

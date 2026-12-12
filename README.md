@@ -36,7 +36,7 @@ headset-side rows only differ where the PC side does.
 | Audio and video streaming | ✅ Done (Steam virtual audio) | ✅ Done |
 | Wi-Fi streaming | ✅ Done | ✅ Done |
 | Wired streaming (USB) | ✅ USB NCM + Fallback ADB | ❔ Untested (same code) |
-| PC hotspot (wireless, no router) | ✅ Done (5 GHz; 6 GHz where the card allows) | ❔ Untested (NetworkManager, 5 GHz only) |
+| PC hotspot (wireless, no router) | ✅ Done (5 GHz; 6 GHz where the card allows) | ❌ Not working yet (hidden on Linux) |
 | SteamVR dashboard | 🟡 Feels wobbly at times | ❌ Currently a hot mess |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
 | High performance | ✅ High encoding performance | ✅ Unbelievable encoding performance |
@@ -66,7 +66,7 @@ What the rows mean:
   [Wi-Fi and USB cable](#wi-fi-and-usb-cable).
 - **PC hotspot:** the "PC hotspot" setting has the PC host a Wi-Fi network of its own,
   "OpenLink streaming", on one of its wireless cards (5 or 6 GHz), and the headset streams over
-  it with no router in between. See [PC hotspot](#pc-hotspot).
+  it with no router in between. Windows only for now. See [PC hotspot](#pc-hotspot).
 - **SteamVR throttling behavior:** the behavior chosen in SteamVR's per-app settings is applied
   to the stream.
 - **High performance:** measured on an RX 6800 under Windows: convert 1–1.6 ms and encode
@@ -176,6 +176,8 @@ Wi-Fi are ignored.
 
 ## PC hotspot
 
+Windows only for now: the Linux version does not work yet, so the option is hidden there.
+
 Pick "PC hotspot" in the desktop app, choose the band (5 or 6 GHz) and the wireless card, and
 save. The PC starts a Wi-Fi network called "OpenLink streaming"; its password is shown in the
 window. On the headset, once: Settings > Wi-Fi, choose "OpenLink streaming" and type the
@@ -195,7 +197,8 @@ hotspot, so the headset keeps internet access.
   channel; Windows then refuses the other band (an Intel AX211 on a 5 GHz router refuses 6 GHz).
   A second card (a USB Wi-Fi adapter) or a wired PC avoids that. 6 GHz needs a Wi-Fi 6E card
   and driver that can host on it, and a Quest 3 or 3S.
-- **Linux** uses NetworkManager (`nmcli`), 5 GHz only: NetworkManager cannot pick the 6 GHz band.
+- **Linux** (not offered yet: it does not work) would use NetworkManager (`nmcli`), 5 GHz only:
+  NetworkManager cannot pick the 6 GHz band.
 - `openlink --hotspot-selftest [5|6] [SECONDS]` starts the hotspot with the saved card and
   password, logs its network and stops it again, without changing the saved mode.
 

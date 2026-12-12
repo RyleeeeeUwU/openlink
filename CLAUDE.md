@@ -130,7 +130,9 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   test them without a headset.
 - **PC hotspot** ("PC hotspot" setting, `server/src/hotspot/`): the PC hosts "OpenLink
   streaming" on a chosen card and band (Windows Mobile Hotspot via WinRT
-  `NetworkOperatorTetheringManager`; Linux `nmcli` AP, 5 GHz only). The headset joins it from its
+  `NetworkOperatorTetheringManager`). Windows only for now (`hotspot::SUPPORTED`): the Linux
+  `nmcli` AP backend does not work yet, so Linux hides the option, loads a saved hotspot mode
+  as Wi-Fi and refuses `--hotspot-selftest`; `linux.rs` stays built for crash cleanup. The headset joins it from its
   own Wi-Fi settings and discovers the PC as on any LAN; the session ignores other networks in
   this mode. The hotspot must never outlive the app: dropped after the window, Ctrl+C/signal
   handlers, and a marker file for crash cleanup.

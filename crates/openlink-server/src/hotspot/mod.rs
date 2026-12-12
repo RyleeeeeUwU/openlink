@@ -6,7 +6,9 @@
 //!   runs on Wi-Fi Direct; it picks the band (5 or 6 GHz) and the card, and gives the headset an
 //!   address and the PC's internet connection.
 //! * **Linux** (`linux.rs`): a NetworkManager access-point connection with `ipv4.method shared`
-//!   (NetworkManager runs DHCP and shares the PC's connection the same way).
+//!   (NetworkManager runs DHCP and shares the PC's connection the same way). It does not work
+//!   yet, so the mode is offered on Windows only ([`SUPPORTED`]); the code stays built, and
+//!   still takes down a hotspot an older version left running.
 //!
 //! The headset joins the network once from its own Wi-Fi settings, with the password shown in
 //! the window (developer mode is not involved), and remembers it; the app then finds the PC
@@ -111,6 +113,11 @@ pub struct Config {
     pub password: String,
 }
 
+/// Whether hotspot mode is offered here. Windows only for now: the Linux backend does not work
+/// yet. Elsewhere the option is hidden, a saved hotspot mode loads as Wi-Fi, and the service
+/// never starts a hotspot.
+pub const SUPPORTED: bool = cfg!(windows);
+
 /// Whether this platform can host the hotspot on `band` at all (cards are checked on start).
 pub fn band_supported(band: HotspotBand) -> bool {
     platform::band_supported(band)
@@ -204,7 +211,7 @@ fn run(status: &Mutex<Status>, settings: &Mutex<Settings>, stop: &AtomicBool) {
         }
 
         let s = settings.lock().unwrap().clone();
-        if s.connection != ConnectionMode::Hotspot {
+        if !SUPPORTED || s.connection != ConnectionMode::Hotspot {
             take_down(&mut hotspot);
             set_state(None);
             last_attempt = None;
@@ -284,6 +291,9 @@ fn run(status: &Mutex<Status>, settings: &Mutex<Settings>, stop: &AtomicBool) {
 /// password on the given band (default 5), reports its network, keeps it up for SECONDS
 /// (default 15) and stops it, without the session or the saved connection mode.
 pub fn selftest(args: &[String]) -> Result<(), String> {
+    if !SUPPORTED {
+        return Err("PC hotspot mode is only available on Windows for now".into());
+    }
     let band = match args.first().map(String::as_str) {
         None | Some("5") => HotspotBand::FiveGHz,
         Some("6") => HotspotBand::SixGHz,
