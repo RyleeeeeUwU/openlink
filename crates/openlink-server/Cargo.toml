@@ -10,7 +10,7 @@ name = "openlink"
 path = "src/main.rs"
 
 [dependencies]
-openlink-protocol.workspace = true
+openlink-protocol = { workspace = true, features = ["gpu"] }
 serde.workspace = true
 log.workspace = true
 env_logger.workspace = true

@@ -7,9 +7,11 @@ use super::SET_SIZE;
 use crate::gbm;
 use crate::host::host;
 use crate::ovr::*;
+use openlink_protocol::gpu;
 use openlink_protocol::video_ipc::{self as vipc, DmabufPlane, DmabufTexture, DriverVideoMsg, RawAttachment};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::OnceLock;
 
 /// One texture's memory.
 pub struct TextureMem {
@@ -224,8 +226,36 @@ fn drm_format_for(vk_format: u32) -> Option<u32> {
     })
 }
 
+/// The GPU to stream from, chosen once ([`openlink_protocol::gpu::pick`]): the textures are
+/// allocated on it and SteamVR is told to render there ([`adapter_id`]).
+fn chosen_gpu() -> Option<&'static gpu::Gpu> {
+    static GPU: OnceLock<Option<gpu::Gpu>> = OnceLock::new();
+    GPU.get_or_init(|| match gpu::pick() {
+        Ok(g) => {
+            log::info!("streaming from {} ({}, SteamVR adapter id {:#x})", g.name, g.path, g.steamvr_id);
+            if !g.encodes_h265 {
+                log::warn!("{} cannot encode H.265 with Vulkan Video; frames cannot be streamed", g.name);
+            }
+            Some(g)
+        }
+        Err(e) => {
+            log::warn!("cannot choose a GPU ({e}); using /dev/dri/renderD128");
+            None
+        }
+    })
+    .as_ref()
+}
+
+/// What SteamVR's compositor must render on (`Prop_GraphicsAdapterLuid_Uint64`): on Linux it
+/// matches the value against the first 8 bytes of each Vulkan device's `deviceUUID`. Without
+/// it the compositor chooses for itself, and on a laptop that may be the other GPU, which
+/// cannot use our textures.
+pub fn adapter_id() -> Option<u64> {
+    chosen_gpu().map(|g| g.steamvr_id)
+}
+
 fn render_node() -> CString {
-    let path = std::env::var("OPENLINK_RENDER_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+    let path = chosen_gpu().map_or("/dev/dri/renderD128", |g| g.path.as_str());
     CString::new(path).unwrap_or_else(|_| c"/dev/dri/renderD128".into())
 }
 

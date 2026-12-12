@@ -262,10 +262,10 @@ struct Pipeline {
     fence_sems: [avk::Semaphore; 4],
     /// Compositor write fences seen: already signalled, still pending, unavailable.
     fence_stats: (u32, u32, u32),
-    /// With [`encode::PIPELINED`]: `converted` and this alternate, as an encode may still
+    /// With [`encode::Encoder::pipelined`]: `converted` and this alternate, as an encode may still
     /// wait on the previous convert's.
     converted_spare: avk::Semaphore,
-    /// With [`encode::PIPELINED`]: finishes encodes and sends them (created on first use).
+    /// With [`encode::Encoder::pipelined`]: finishes encodes and sends them (created on first use).
     finisher: Option<Finisher>,
 }
 
@@ -295,7 +295,7 @@ struct FinishDone {
     send_error: bool,
 }
 
-/// [`encode::PIPELINED`]: a thread that waits for each encode and sends it to the headset the
+/// [`encode::Encoder::pipelined`]: a thread that waits for each encode and sends it to the headset the
 /// moment it is done, while the video thread converts the next frame.
 struct Finisher {
     jobs: Option<std::sync::mpsc::SyncSender<FinishJob>>,
@@ -514,14 +514,17 @@ impl Pipeline {
         #[cfg(not(windows))]
         let _ = frame_id;
 
-        // Dmabufs come from the "foreign" queue family; D3D11 memory from "external".
-        let foreign =
-            if cfg!(windows) { avk::QUEUE_FAMILY_EXTERNAL } else { avk::QUEUE_FAMILY_FOREIGN_EXT };
+        // Dmabufs come from the "foreign" queue family; D3D11 memory and NVIDIA's opaque fds
+        // (shared by the same driver) from "external".
+        #[cfg(target_os = "linux")]
+        let owner = |img: &Imported| if img.dmabuf { avk::QUEUE_FAMILY_FOREIGN_EXT } else { avk::QUEUE_FAMILY_EXTERNAL };
+        #[cfg(windows)]
+        let owner = |_: &Imported| avk::QUEUE_FAMILY_EXTERNAL;
         let ownership = |img: &Imported, acquire: bool| {
             let (src_q, dst_q) = if acquire {
-                (foreign, ctx.compute_family)
+                (owner(img), ctx.compute_family)
             } else {
-                (ctx.compute_family, foreign)
+                (ctx.compute_family, owner(img))
             };
             let b = avk::ImageMemoryBarrier2::default()
                 .image(img.image)
@@ -828,17 +831,26 @@ impl<'a> Connection<'a> {
         }
         let Some(ctx) = &self.ctx else { return };
         let mut fds = fds.into_iter();
+        let mut imported = 0;
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut kind = "";
         for tex in &set.textures {
             let tex_fds: Vec<Attachment> = fds.by_ref().take(tex.planes.len()).collect();
             match Imported::new(ctx, set, tex, tex_fds) {
                 Ok(img) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        kind = if img.dmabuf { ", dmabuf" } else { ", opaque fd" };
+                    }
                     self.imports.insert(tex.handle, img);
+                    imported += 1;
                 }
                 Err(e) => log::error!("video: cannot import texture {:#x}: {e}", tex.handle),
             }
         }
         log::info!(
-            "video: imported {}x{} {} textures (modifier {:#x}, {} plane(s))",
+            "video: imported {imported} of {} {}x{} {} textures (modifier {:#x}, {} plane(s){kind})",
+            set.textures.len(),
             set.width,
             set.height,
             String::from_utf8_lossy(&set.drm_format.to_le_bytes()),
@@ -954,7 +966,7 @@ impl<'a> Connection<'a> {
             })
         };
 
-        if encode::PIPELINED {
+        if p.encoder.pipelined() {
             // This frame was converted while the previous one encoded; that encode must be
             // finished before this one is submitted (they share the bitstream buffer).
             let finisher = p.finisher.get_or_insert_with(|| Finisher::new(self.sender.clone()));
@@ -1084,6 +1096,16 @@ impl<'a> Connection<'a> {
     }
 }
 
+/// The GPU a selftest runs on. Linux: the one the driver streams from
+/// ([`openlink_protocol::gpu::pick`], which `OPENLINK_RENDER_NODE` overrides). Windows: the
+/// first GPU that can encode.
+fn selftest_gpu() -> Result<u64> {
+    #[cfg(target_os = "linux")]
+    return Ok(openlink_protocol::gpu::pick()?.render_node);
+    #[cfg(windows)]
+    return Ok(0);
+}
+
 /// `openlink --encode-selftest WxH FRAMES [OUT [SOURCE.yuv [QP_RIGHT [MBPS]]]]`: drives the encoder alone (no
 /// SteamVR) to debug Vulkan Video without the rest of the pipeline. The source is a scrolling
 /// test pattern, identical in the left and right halves (so per-half quality can be compared);
@@ -1095,16 +1117,7 @@ pub fn selftest(args: &[String]) -> Result<()> {
     let frames: u32 = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(300);
     let mut out = args.get(2).map(std::fs::File::create).transpose().map_err(|e| e.to_string())?;
     let mut source_out = args.get(3).map(std::fs::File::create).transpose().map_err(|e| e.to_string())?;
-    // Linux: the first render node, where the driver allocates too. Windows: the first GPU
-    // that can encode.
-    #[cfg(target_os = "linux")]
-    let gpu = {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/dev/dri/renderD128").map_err(|e| e.to_string())?.rdev()
-    };
-    #[cfg(windows)]
-    let gpu = 0;
-    let ctx = Context::new(gpu)?;
+    let ctx = Context::new(selftest_gpu()?)?;
     // QP_RIGHT: a quantization delta map adding that much QP to the right half, to check that
     // the implementation applies one (the halves' PSNR then differ).
     let qp_right: Option<f32> = args.get(4).and_then(|v| v.parse().ok()).filter(|v| *v != 0.0);
@@ -1244,14 +1257,7 @@ pub fn convert_selftest(args: &[String]) -> Result<()> {
     if source.len() != (sw * sh * 4) as usize {
         return Err(format!("{} bytes is not {sw}x{sh} RGBA", source.len()));
     }
-    #[cfg(target_os = "linux")]
-    let gpu = {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/dev/dri/renderD128").map_err(|e| e.to_string())?.rdev()
-    };
-    #[cfg(windows)]
-    let gpu = 0;
-    let ctx = Context::new(gpu)?;
+    let ctx = Context::new(selftest_gpu()?)?;
     let d = &ctx.device;
     let (cw, ch) = (2 * ew, eh + eh % 2);
     let mut converter = convert::Converter::new(&ctx, cw, ch, ew, eh, None)?;

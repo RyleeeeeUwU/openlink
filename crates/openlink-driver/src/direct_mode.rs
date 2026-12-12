@@ -241,6 +241,13 @@ pub(crate) fn adapter_luid() -> Option<u64> {
     with(|c| c.gpu.init())
 }
 
+/// Linux: the GPU SteamVR must render on, the one the textures are allocated on (see
+/// [`platform::adapter_id`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn adapter_luid() -> Option<u64> {
+    platform::adapter_id()
+}
+
 /// The server finished with `frame_id` (and every frame before it).
 pub(crate) fn release(frame_id: u64) {
     with(|c| {

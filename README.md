@@ -86,10 +86,16 @@ What the rows mean:
 - **Quest GUI:** the app connects on its own (LAN discovery) but shows nothing in the headset
   before the stream starts: no status, pairing or settings screen.
 - **GPU support:** any GPU whose driver has Vulkan Video H.265 encode should work. AMD is
-  verified on both systems. NVIDIA's Windows driver (596.49, RTX 4060 Laptop GPU) passes the
+  verified on both systems; on Linux, AMD encodes now overlap the next frame's convert as on
+  Windows and NVIDIA (not yet measured on an AMD GPU). NVIDIA's Windows driver (596.49, RTX 4060 Laptop GPU) passes the
   encoder self-test at 5.7 ms per full-size frame and streams to a Quest 3 at 90 fps, 0 lost;
   there SteamVR's compositor does not wait for vsync on its own, so the driver holds it in
-  `PostPresent`. NVIDIA on Linux is not tested yet, nor is Intel.
+  `PostPresent`. NVIDIA's Linux driver (620.73, same GPU, EndeavourOS) streams SteamVR and
+  OpenXR games to a Quest 3 over USB at 90 and 120 Hz, 0 lost (foveated: convert 2-2.7 ms
+  and encode 5.4-7.2 ms, overlapped). On a laptop with an integrated GPU too, OpenLink picks
+  the GPU that can encode (discrete first) and has SteamVR render there, with no PRIME
+  variables in SteamVR's launch options (`OPENLINK_RENDER_NODE=/dev/dri/renderD129` in the
+  environment of Steam and the desktop app overrides the choice). Intel is not tested yet.
 - **Headset model:** the headset and controllers are named as Meta's own driver (Link) names
   them, with the Quest status icons, so SteamVR and games see e.g. a Meta Quest 3 with Touch
   Plus controllers. The controllers are the ones actually in use (Touch, Touch Plus or Touch
@@ -230,8 +236,10 @@ Steam's runtime launcher service, `vrcompositor` cannot start.
 
 ## Play on a Quest (Linux)
 
-Needs a GPU with Vulkan Video H.265 encode (e.g. RADV on RX 6000+), PipeWire (building needs its
-headers and clang), and the Quest in developer mode on the same LAN as the PC.
+Needs a GPU with Vulkan Video H.265 encode (e.g. RADV on RX 6000+, or NVIDIA's driver, tested
+on an RTX 4060), PipeWire (building needs its headers and clang), and the Quest in developer
+mode on the same LAN as the PC. With two GPUs, the one that can encode (discrete first) is
+used: the driver's log in `vrserver.txt` names it ("streaming from ...").
 
 ```sh
 # once: Android toolchain (Arch) and the Rust target

@@ -16,6 +16,10 @@ pub struct Imported {
     /// Kept to export the compositor's implicit write fence each frame.
     #[cfg(target_os = "linux")]
     fd: OwnedFd,
+    /// The memory is a dmabuf (implicit fences, the "foreign" queue family) rather than an
+    /// NVIDIA opaque fd (see [`Imported::new`]).
+    #[cfg(target_os = "linux")]
+    pub dmabuf: bool,
     /// The driver's texture and our copy, which `image` is.
     #[cfg(windows)]
     pub d3d: super::d3d::Texture,
@@ -54,12 +58,22 @@ impl Imported {
         let mut modifier = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
             .drm_format_modifier(set.modifier)
             .plane_layouts(&layouts);
-        let mut external = vk::ExternalMemoryImageCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         // No modifier (an image SteamVR allocated for an application): the layout lives in the
         // buffer's kernel metadata, which RADV applies to an optimal-tiling image bound to a
         // dedicated import.
         let implicit = set.modifier == vipc::DRM_FORMAT_MOD_INVALID;
+        // NVIDIA's SteamVR shares those images as opaque fds (they read as `/dev/nvidiactl`),
+        // not dmabufs: imported as a dmabuf, no memory type accepted them and a running game
+        // stopped the video. Opaque fds carry an optimal-tiling image between processes on the
+        // same GPU and driver, which the encoder always is. (RADV's opaque fds are dmabufs, so
+        // AMD keeps the dmabuf import.)
+        let dmabuf = !implicit || is_dmabuf(&fd);
+        let handle_type = if dmabuf {
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
+        } else {
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+        };
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -82,35 +96,33 @@ impl Imported {
                 e
             };
             let req = d.get_image_memory_requirements(image);
-            let mut fd_props = vk::MemoryFdPropertiesKHR::default();
-            check(
-                ctx.ext_mem_fd.get_memory_fd_properties(
-                    vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
-                    fd.as_raw_fd(),
-                    &mut fd_props,
-                ),
-                "vkGetMemoryFdPropertiesKHR",
-            )
-            .map_err(fail)?;
-            let ty = ctx
-                .memory_type(req.memory_type_bits & fd_props.memory_type_bits, vk::MemoryPropertyFlags::empty())
-                .ok_or_else(|| fail("no memory type can import this dmabuf".into()))?;
+            let ty = if dmabuf {
+                let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+                check(
+                    ctx.ext_mem_fd.get_memory_fd_properties(handle_type, fd.as_raw_fd(), &mut fd_props),
+                    "vkGetMemoryFdPropertiesKHR",
+                )
+                .map_err(fail)?;
+                ctx.memory_type(req.memory_type_bits & fd_props.memory_type_bits, vk::MemoryPropertyFlags::empty())
+            } else {
+                // Opaque fds have no properties to query; the memory is the image's own.
+                ctx.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            }
+            .ok_or_else(|| fail("no memory type can import this texture".into()))?;
             // Vulkan takes ownership of the fd it imports, so give it a duplicate.
             let dup = fd.try_clone().map_err(|e| fail(format!("dup: {e}")))?;
-            let mut import = vk::ImportMemoryFdInfoKHR::default()
-                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-                .fd(dup.as_raw_fd());
+            let mut import = vk::ImportMemoryFdInfoKHR::default().handle_type(handle_type).fd(dup.as_raw_fd());
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
             let alloc = vk::MemoryAllocateInfo::default()
                 .allocation_size(req.size)
                 .memory_type_index(ty)
                 .push_next(&mut import)
                 .push_next(&mut dedicated);
-            let memory = check(d.allocate_memory(&alloc, None), "vkAllocateMemory (dmabuf)").map_err(fail)?;
+            let memory = check(d.allocate_memory(&alloc, None), "vkAllocateMemory (import)").map_err(fail)?;
             // Success: the driver owns the duplicate now.
             let _ = dup.into_raw_fd();
             let view = bind_and_view(ctx, image, memory, format).map_err(fail)?;
-            Ok(Self { handle: tex.handle, image, view, memory, fd, width: set.width, height: set.height })
+            Ok(Self { handle: tex.handle, image, view, memory, fd, dmabuf, width: set.width, height: set.height })
         }
     }
 
@@ -172,9 +184,13 @@ impl Imported {
     }
 
     /// A sync file that signals when the compositor's pending writes to this texture are done
-    /// (the dmabuf's implicit fences). `None` if the kernel cannot export one.
+    /// (the dmabuf's implicit fences). `None` if the kernel cannot export one, or the texture
+    /// is not a dmabuf.
     #[cfg(target_os = "linux")]
     pub fn write_fence(&self) -> Option<OwnedFd> {
+        if !self.dmabuf {
+            return None;
+        }
         #[repr(C)]
         struct ExportSyncFile {
             flags: u32,
@@ -201,6 +217,14 @@ impl Imported {
             ctx.device.free_memory(self.memory, None);
         }
     }
+}
+
+/// Whether `fd` is a dmabuf (`/dmabuf:` in `/proc/self/fd`, `anon_inode:dmabuf` before Linux
+/// 5.3) rather than another driver handle.
+#[cfg(target_os = "linux")]
+fn is_dmabuf(fd: &OwnedFd) -> bool {
+    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .is_ok_and(|p| p.to_str().is_some_and(|p| p.starts_with("/dmabuf:") || p == "anon_inode:dmabuf"))
 }
 
 /// Binds `memory` to `image` and creates its view; frees `memory` on failure (the caller

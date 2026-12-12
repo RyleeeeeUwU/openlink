@@ -61,12 +61,26 @@ struct Quirks {
     /// on-demand IDRs break. RADV ignores the invalid combination and keeps it; other drivers
     /// are not given it.
     reference_pattern_flat: bool,
+    /// Convert the next frame while the current one encodes, with two source images
+    /// ([`Encoder::submit`] and [`Pending::finish`] on another thread), so a frame takes the
+    /// longer of the two rather than their sum. AMD's Windows driver needs it at 90 Hz: a
+    /// full-size Quest 3 frame (4160x2208) encodes in 10.3 ms, and with the 1-1.6 ms convert
+    /// one after the other a 90 Hz stream managed 82 fps. NVIDIA under Linux keeps its clocks
+    /// as low as the load allows (about 1 GHz on a laptop RTX 4060 streaming SteamVR's home),
+    /// where a foveated Quest 3 frame took 2.7 ms to convert and 7.2 ms to encode: in sequence
+    /// that fits 90 Hz but not 120. RADV pipelines too: on an RX 6800 a foveated Quest 3 frame
+    /// takes about 7.8 ms to encode, and with a 40% foveation band (10.2 ms) encodes in
+    /// sequence with the convert skipped frames at 90 Hz. The overlap costs no latency: a
+    /// finisher thread sends each frame the moment its encode completes. Other vendors (Intel,
+    /// untested) encode in sequence.
+    pub pipelined: bool,
 }
 
 impl Quirks {
     fn for_device(ctx: &Context) -> Self {
         let nvidia = ctx.vendor_id == super::vk::VENDOR_NVIDIA;
-        let amd_windows = cfg!(windows) && ctx.vendor_id == super::vk::VENDOR_AMD;
+        let amd = ctx.vendor_id == super::vk::VENDOR_AMD;
+        let amd_windows = cfg!(windows) && amd;
         Self {
             reset_with_first_frame: amd_windows,
             software_rate_control: amd_windows,
@@ -79,15 +93,10 @@ impl Quirks {
             },
             min_cb_log2: if nvidia { 4 } else { 3 },
             reference_pattern_flat: cfg!(target_os = "linux") && !nvidia,
+            pipelined: cfg!(windows) || nvidia || amd,
         }
     }
 }
-
-/// Convert the next frame while the current one encodes ([`Encoder::submit`] and
-/// [`Pending::finish`] on another thread), with two source images. On AMD's Windows driver a
-/// full-size Quest 3 frame (4160x2208) takes 10.3 ms to encode, which with the 1-1.6 ms convert
-/// did not fit a 90 Hz frame done one after the other (82 fps). Linux encodes in sequence.
-pub const PIPELINED: bool = cfg!(windows);
 
 /// An encode in flight, finished with [`Pending::finish`] (on any thread).
 pub struct Pending {
@@ -421,7 +430,7 @@ pub struct Encoder {
     pub src: vk::Image,
     src_memory: vk::DeviceMemory,
     src_view: vk::ImageView,
-    /// With [`PIPELINED`]: a second source image, swapped with `src` at each submit.
+    /// With [`Quirks::pipelined`]: a second source image, swapped with `src` at each submit.
     spare_src: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
     dpb: vk::Image,
     dpb_memory: vk::DeviceMemory,
@@ -792,7 +801,7 @@ impl Encoder {
             undo.push(move |c| c.device.destroy_query_pool(query_pool, None));
             (src, src_memory, src_view, dpb, dpb_memory, dpb_views, bitstream, bitstream_memory, bitstream_ptr, query_pool)
         };
-        let spare_src = if PIPELINED {
+        let spare_src = if quirks.pipelined {
             // SAFETY: as above.
             unsafe {
                 let image = check(d.create_image(&src_info, None), "vkCreateImage (encode src)")?;
@@ -916,6 +925,13 @@ impl Encoder {
             }
         }
         Ok(enc)
+    }
+
+    /// Whether frames go through [`Encoder::submit`] and a finisher thread, so the next
+    /// frame converts while this one encodes ([`Quirks::pipelined`]), rather than
+    /// [`Encoder::encode`].
+    pub fn pipelined(&self) -> bool {
+        self.quirks.pipelined
     }
 
     /// The next frame will be an IDR (e.g. after the client reports loss).

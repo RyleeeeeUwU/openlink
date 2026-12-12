@@ -15,5 +15,12 @@ socket2 = "0.6"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", optional = true }
+
+[features]
+# Linux: `gpu`, the choice of the GPU to stream from (Vulkan), for the driver and the server.
+gpu = ["dep:ash"]
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Performance", "Win32_Networking_WinSock", "Win32_System_IO"] }

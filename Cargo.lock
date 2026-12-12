@@ -1972,6 +1972,7 @@ dependencies = [
 name = "openlink-protocol"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "libc",
  "log",
  "postcard",

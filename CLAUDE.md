@@ -91,7 +91,10 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   H.265 with Vulkan Video, zero-copy. Each frame carries the pose it was rendered with
   (`render_pose.rs` corrects SteamVR's one-frame-stale compositor pose) and the Quest reprojects
   from it. The headset reports display timing back so the server paces SteamVR's vsync and
-  photon latency to it.
+  photon latency to it. Driver and server pick the same GPU (`openlink_protocol::gpu`: H.265
+  encode, discrete first; `OPENLINK_RENDER_NODE` overrides) and the driver points SteamVR at it
+  with `Prop_GraphicsAdapterLuid_Uint64` (first 8 bytes of the Vulkan `deviceUUID`). On NVIDIA,
+  applications' images arrive as opaque Vulkan fds, not dmabufs (`import.rs` checks which).
 - **Video (Windows)**: same component, but the driver creates D3D11 textures with legacy shared
   handles (`direct_mode/windows.rs`; Linux allocation is in `direct_mode/linux.rs`) and signals
   a shared `ID3D11Fence` per frame after acquiring SteamVR's sync texture. `video_ipc` runs over
@@ -101,8 +104,9 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   `encode.rs` sets QP per frame through CBR's min/max QP, `SoftRateControl`; its constant-QP
   mode is 3x slower) and always writes SAO slice syntax (so the SPS enables SAO). NVIDIA needs a
   16x16 minimum coding block and LOW_LATENCY tuning to be fast (44 → 5.7 ms per full frame).
-  These per-vendor choices live in `encode::Quirks`, keyed on the Vulkan vendor ID. Windows
-  pipelines encodes (`encode::PIPELINED`: two source images, a finisher thread). Never time
+  These per-vendor choices live in `encode::Quirks`, keyed on the Vulkan vendor ID. Windows,
+  and AMD and NVIDIA on Linux, pipeline encodes (`Quirks::pipelined`: two source images, a
+  finisher thread). Never time
   `--encode-selftest` while a stream is running: both share the video engine. Check any encoder change's output with FFmpeg
   (`ffmpeg -err_detect +bitstream -i out.h265 -f null -`): the Quest decoder only says
   "Unsupported input buffer".

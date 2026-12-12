@@ -10,7 +10,7 @@ name = "driver_openlink"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-openlink-protocol.workspace = true
+openlink-protocol = { workspace = true, features = ["gpu"] }
 openlink-tracking.workspace = true
 glam.workspace = true
 log.workspace = true

@@ -117,11 +117,11 @@ is cached for the next SteamVR start, before a headset connects.
 
 | Stage | Windows | Linux |
 |---|---|---|
-| Frame capture | `IVRDriverDirectModeComponent` → D3D11 textures with legacy shared handles, created by the driver | `IVRDriverDirectModeComponent` → GBM dmabufs (compositor) or SteamVR-allocated images shared as dmabufs (applications) |
-| Driver → server | loopback TCP (`video_ipc`); handles inside the messages; a shared `ID3D11Fence` per frame | abstract-namespace `SOCK_SEQPACKET`; fds as `SCM_RIGHTS`; implicit dmabuf fences |
-| Import | D3D11 opens the textures and copies each frame into NT-handle textures Vulkan imports | Vulkan imports the dmabufs directly |
+| Frame capture | `IVRDriverDirectModeComponent` → D3D11 textures with legacy shared handles, created by the driver | `IVRDriverDirectModeComponent` → GBM dmabufs (compositor) or SteamVR-allocated images shared as dmabufs (applications; opaque Vulkan memory fds on NVIDIA) |
+| Driver → server | loopback TCP (`video_ipc`); handles inside the messages; a shared `ID3D11Fence` per frame | abstract-namespace `SOCK_SEQPACKET`; fds as `SCM_RIGHTS`; implicit dmabuf fences where the driver has them, and SteamVR finishes its GPU work before `Present` |
+| Import | D3D11 opens the textures and copies each frame into NT-handle textures Vulkan imports | Vulkan imports the fds directly |
 | Colour convert | compute shader to NV12 (Vulkan) | same |
-| Encode | Vulkan Video H.265, QP per frame chosen by the server; NVENC/AMF planned | Vulkan Video H.265, CBR; VA-API/NVENC planned |
+| Encode | Vulkan Video H.265, QP per frame chosen by the server; NVENC/AMF planned | Vulkan Video H.265, CBR (pipelined on AMD and NVIDIA); VA-API/NVENC planned |
 | Transport | UDP, Reed-Solomon parity per 48 datagrams, adaptive bitrate | same |
 | Decode | `AMediaCodec` in low-latency mode on the Quest | same |
 | Display | OpenXR swapchain plus reprojection with the render pose | same |
@@ -135,7 +135,7 @@ native headset's is) and the stream's full-resolution size is measured against i
 default 100% the center is encoded 1:1 with what SteamVR renders, and foveation squeezes the
 periphery, where the lens spreads the panel's pixels out (default 25% band: 1746x1886 coded per
 eye on a Quest 3, 6.6 MP for both eyes, about 7.8 ms to encode on an RX 6800; a 40% band's 8.9 MP
-took 10.2 ms and skipped frames at 90 Hz on Linux, where encodes are not pipelined). The stream used to be the panel's size everywhere
+took 10.2 ms and skipped frames at 90 Hz on Linux with RADV while encodes there were not pipelined). The stream used to be the panel's size everywhere
 (SteamVR's 100% was that enlarged for the lens), which sent the center at 0.65x of what SteamVR
 rendered there; the Quest compositor then spread each streamed pixel over ~1.5 panel pixels and
 text looked soft next to other streamers. A dump of the stream (`--dump-video`) showed it crisp,
@@ -180,6 +180,45 @@ semaphore. Windows has no `SOCK_SEQPACKET`, so the link is loopback TCP with len
 messages and a writer thread whose bounded queue gives `try_send` the same never-block
 behaviour.
 
+**Linux GPU choice** (`openlink_protocol::gpu`). The driver allocates the compositor's
+textures on one render node, SteamVR's compositor renders on a Vulkan device of its own choosing,
+and the server encodes on a third choice; all three must be the same GPU. The driver used to
+assume `/dev/dri/renderD128`, which on a laptop with an Intel iGPU and an NVIDIA dGPU is the
+iGPU: it cannot encode H.265, and SteamVR's compositor, free to pick the NVIDIA GPU, imported the
+iGPU's linear dmabufs there and hung in its first frames. Now the driver and the server both
+enumerate the Vulkan devices that have a DRM render node and take the one that has
+`VK_KHR_video_encode_h265`, a discrete one before an integrated one, then the one with the most
+device-local memory (`OPENLINK_RENDER_NODE` overrides it). The driver steers SteamVR there with
+`Prop_GraphicsAdapterLuid_Uint64`, as on Windows: on Linux the compositor compares it with the
+first 8 bytes of each device's `VkPhysicalDeviceIDProperties::deviceUUID`, little-endian (its log
+prints "HMD deviceUUID is ..." and "Found adapter LUID specified by HMD driver"). So no PRIME
+offload variables are needed in SteamVR's launch options.
+
+**NVIDIA's Linux driver** (620.73, RTX 4060 Laptop GPU) differs from RADV in what SteamVR hands
+over:
+
+- The compositor's own textures are the driver's GBM dmabufs (block-linear modifiers such as
+  `0x300000000606014`) and import as on RADV. Applications' images, which SteamVR allocates
+  (`NewSharedVulkanImage`), arrive as opaque Vulkan memory fds (the fd is `/dev/nvidiactl`, not a
+  dmabuf), so `vkGetMemoryFdPropertiesKHR` and a dmabuf import fail. The server tells them apart
+  by the fd's link in `/proc/self/fd`, imports the others as `OPAQUE_FD` with a dedicated
+  allocation, and transfers them from `QUEUE_FAMILY_EXTERNAL` rather than `FOREIGN_EXT`.
+- NVIDIA attaches no implicit fences to dmabufs (every compositor texture's write fence reads
+  "already signalled"), and SteamVR passes a sync texture of 0 to `Present` on Linux, so there is
+  nothing to wait on. None is needed: a probe that painted each texture magenta after the server
+  had read it found no magenta in the next read of the same texture, in 1800 compositor frames
+  and in an OpenXR application's frames. SteamVR waits for its own GPU work before it presents.
+- Under a light load (SteamVR Home) the driver's power management held the GPU at about 1 GHz
+  instead of its 1755 MHz video clock, so a foveated frame (3520x1888 coded) took 7.2 ms to
+  encode, where Windows did a full-size one in 5.7 ms, plus 2-2.7 ms to convert: 10 ms in
+  sequence fits a 90 Hz frame but not a 120 Hz one. Encodes are pipelined as on Windows
+  (`Quirks::pipelined`): over USB to a Quest 3 at 120 Hz the server sent 119.7 fps and the
+  headset showed 118.5 new pictures a second, none lost; at 90 Hz, 90 fps, nothing skipped.
+  Present-to-photon was 27-30 ms with an OpenXR test scene and 36-39 ms with SteamVR Home at
+  about 190 Mbit/s, where the Quest's decoder alone took 10 ms of it.
+- The video engine's quirks are those of NVIDIA's Windows driver (below): 16x16 minimum coding
+  blocks and LOW_LATENCY tuning, keyed on the vendor ID.
+
 **A busy GPU is not a hung one.** The convert and encode share the GPU with the game, and
 behind a game that loads it fully they wait their turn: a Quest 3 at 144 Hz on a laptop RTX
 4060 took the 2 ms convert to 14 and then 37 ms, and one frame waited over a second. That used
@@ -187,8 +226,8 @@ to count as a lost device and switched video off until SteamVR restarted. Waits 
 second and give up only after 5 s (`vk::GPU_STALL_LIMIT_NS`); a real hang ends sooner, as
 Windows resets a GPU stuck for 2 s and Vulkan reports `ERROR_DEVICE_LOST`. Frames that arrive
 meanwhile are skipped, not queued. To wait less, the server asks for high global priority on
-its Vulkan queues (NVIDIA refuses it to a process that is not elevated:
-`ERROR_NOT_PERMITTED`, and the queues stay at normal priority) and raises its D3D11 device's GPU
+its Vulkan queues (NVIDIA refuses it to a process that is not elevated, on Linux one without
+`CAP_SYS_NICE`: `ERROR_NOT_PERMITTED`, and the queues stay at normal priority) and raises its D3D11 device's GPU
 thread priority, which the copy runs on.
 
 **Waiting for SteamVR is not converting.** A frame reaches the server when SteamVR presents
@@ -223,9 +262,11 @@ the encoder works around, all gated on AMD under Windows (`encode::Quirks`):
   are 25% slower.
 - A full-size Quest 3 frame (4160x2208) takes 10.3 ms whatever the QP, so with the convert
   (1-1.6 ms) one after the other a 90 Hz stream managed 82 fps. Encodes are pipelined
-  (`encode::PIPELINED`): the next frame is converted into a second source image while the
+  (`Quirks::pipelined`): the next frame is converted into a second source image while the
   current one encodes, and a finisher thread sends each frame the moment its encode completes,
-  so the overlap costs no latency (90 fps, nothing skipped). Linux encodes in sequence.
+  so the overlap costs no latency (90 fps, nothing skipped). On Linux NVIDIA (above) and RADV
+  pipeline too; RADV had encoded in sequence, and with a 40% foveation band (10.2 ms encode
+  on an RX 6800) skipped frames at 90 Hz.
 
 **NVIDIA's Vulkan Video driver** (Windows 596.49, RTX 4060 Laptop GPU) first encoded a
 full-size 4128x2208 frame in 44 ms (22 fps live), while FFmpeg's `hevc_vulkan` on the same GPU
@@ -514,6 +555,7 @@ it itself through `WifiNetworkSpecifier`, which needs the password on the headse
 3. **Video on Linux (done).** Direct mode capture as dmabufs, Vulkan Video H.265, UDP video
    transport, decode and reprojection on the headset.
 4. **Windows (done, Vulkan Video).** The same pipeline over D3D11 shared textures, WASAPI
-   audio. Next: testing on a real Quest and on NVIDIA/Intel, NVENC/AMF as alternatives.
+   audio. Tested on a Quest 3 with AMD and NVIDIA GPUs, on Windows and Linux. Next: Intel,
+   NVENC/AMF as alternatives.
 5. **Quality.** FEC and adaptive bitrate (done), foveated encoding (done), USB as a network link or through adb (done),
    Quest Pro face/eye tracking, hand tracking with skeletal input.

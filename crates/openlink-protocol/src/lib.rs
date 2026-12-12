@@ -20,6 +20,8 @@ pub mod audio;
 pub mod clock;
 pub mod fec;
 pub mod foveation;
+#[cfg(all(target_os = "linux", feature = "gpu"))]
+pub mod gpu;
 pub mod net;
 pub mod time;
 pub mod usb;

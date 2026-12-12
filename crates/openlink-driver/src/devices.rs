@@ -129,12 +129,12 @@ unsafe extern "C" fn hmd_activate(_this: *mut c_void, id: u32) -> EVRInitError {
         h.set_bool(c, prop::Hmd_SupportsAppThrottling_Bool, use_direct_mode());
         h.set_bool(c, prop::DeviceIsWireless_Bool, true);
         h.set_bool(c, prop::DeviceProvidesBatteryStatus_Bool, true);
-        // Windows: SteamVR renders on the adapter the HMD names. Ours is the one the swap
-        // textures are created on, so the compositor can open them.
-        #[cfg(windows)]
+        // SteamVR renders on the adapter the HMD names. Ours is the one the swap textures are
+        // created on, so the compositor can open them (Windows: a DXGI LUID; Linux: the start
+        // of the Vulkan device UUID, which SteamVR matches the same property against).
         match crate::direct_mode::adapter_luid() {
             Some(luid) => h.set_u64(c, prop::GraphicsAdapterLuid_Uint64, luid),
-            None => log::error!("no D3D11 adapter; SteamVR picks its own and frames cannot be streamed"),
+            None => log::error!("no GPU to stream from; SteamVR picks its own and frames may not be streamable"),
         }
         // Windows: Steam's virtual speakers and microphone, which the server streams, are this
         // headset's audio devices; SteamVR makes them the defaults while it runs.
