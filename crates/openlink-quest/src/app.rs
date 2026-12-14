@@ -7,8 +7,9 @@
 
 use crate::decoder::{self, Output};
 use crate::egl;
+use crate::launcher::{Launcher, LauncherRef};
 use crate::play_space::{self, PlayOrigin};
-use crate::render::Renderer;
+use crate::render::{Renderer, StatusRenderer};
 use crate::tracking::{Actions, XrTracking};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use glam::{Quat, Vec3};
@@ -81,6 +82,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
 
     let egl = egl::Context::new()?;
     let mut renderer = Renderer::new(egl.gl())?;
+    let mut status_renderer = StatusRenderer::new(egl.gl())?;
+    let launcher: LauncherRef = Arc::new(Mutex::new(Launcher::default()));
     // SAFETY: a valid, current GLES context on this thread.
     let (session, mut waiter, mut stream) = unsafe {
         instance.create_session::<xr::OpenGlEs>(
@@ -120,6 +123,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let recommended = (views[0].recommended_image_rect_width, views[0].recommended_image_rect_height);
     // Sized to the stream once the server says what it sends, so pictures are not resampled twice.
     let mut eyes: Vec<Eye> = Vec::new();
+    // The floating launcher/status panel, at a fixed readable size.
+    let mut status_eye = create_eye(&session, (1024, 512))?;
 
     let mut refresh_rates = vec![72.0];
     if exts.fb_display_refresh_rate {
@@ -312,6 +317,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         last_hmd: None,
                         lost_hmd: (0, None),
                         app: app.clone(),
+                        launcher: launcher.clone(),
                     };
                     start_client(app.clone(), tracking, output.clone(), client.clone(), stop.clone());
                 }
@@ -398,9 +404,57 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 c.reporter.vsync_shift(shift_ns);
             }
         }
-        let Some(picture) = shown.filter(|_| state.should_render && !eyes.is_empty()) else {
+        if !state.should_render {
             stream.end(state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[]).map_err(e("xrEndFrame"))?;
             continue;
+        }
+
+        // The launcher's list and selection. The tracking thread queues stick/trigger edges;
+        // the selection and the launch request live here, where the shortcut list is known.
+        let shortcuts = client
+            .get()
+            .map(|c| c.state.lock().unwrap().shortcuts.clone())
+            .unwrap_or_default();
+        let (menu_open, selected) = {
+            let mut l = launcher.lock().unwrap();
+            if shortcuts.is_empty() {
+                l.open = false;
+                l.navigate = 0;
+                l.activate = false;
+            } else {
+                l.selected = l.selected.min(shortcuts.len() - 1);
+                if l.navigate != 0 {
+                    l.selected = (l.selected as i32 + l.navigate).rem_euclid(shortcuts.len() as i32) as usize;
+                    l.navigate = 0;
+                }
+                if l.activate {
+                    l.pending_launch = Some(shortcuts[l.selected].id);
+                    l.activate = false;
+                }
+            }
+            (l.open, l.selected)
+        };
+        if menu_open {
+            let names: Vec<String> = shortcuts.iter().map(|s| s.name.clone()).collect();
+            let layer = render_menu_layer(&mut status_eye, &mut status_renderer, &local, &names, selected)?;
+            stream.end(state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[&layer]).map_err(e("xrEndFrame"))?;
+            continue;
+        }
+
+        let picture = match shown.filter(|_| !eyes.is_empty()) {
+            Some(picture) => picture,
+            None => {
+                let layer = render_status_layer(
+                    &mut status_eye,
+                    &mut status_renderer,
+                    &local,
+                    client.get().is_some(),
+                    props.system_name.clone(),
+                    system_property(SERVER_PROPERTY).filter(|s| !s.is_empty()),
+                )?;
+                stream.end(state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[&layer]).map_err(e("xrEndFrame"))?;
+                continue;
+            }
         };
 
         for (i, eye) in eyes.iter_mut().enumerate() {
@@ -466,6 +520,71 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
 struct Connected {
     state: Arc<Mutex<ClientState>>,
     reporter: FrameReporter,
+}
+
+/// Draws the status text into the floating panel and returns it as a composition layer.
+fn render_status_layer<'a>(
+    eye: &'a mut Eye,
+    renderer: &mut StatusRenderer,
+    space: &'a xr::Space,
+    connected: bool,
+    model: String,
+    server_override: Option<String>,
+) -> Result<xr::CompositionLayerQuad<'a, xr::OpenGlEs>, String> {
+    let lines = vec![
+        if connected { "Connected to PC".into() } else { "Waiting for PC".into() },
+        if connected { "Start SteamVR on PC".into() } else { "On PC: OpenLink -> Guided setup".into() },
+        if connected { "Connected headset scans LAN automatically".into() } else { "Same Wi-Fi / LAN discovery".into() },
+        format!("PC address override: {}", server_override.unwrap_or_else(|| "not set".into())),
+        format!("Headset: {model}"),
+        if connected { "Controllers: Meta recentres; PC has settings".into() } else { "Controllers: open Quest app + PC setup".into() },
+    ];
+
+    let index = eye.swapchain.acquire_image().map_err(|err| format!("status acquire: {err}"))?;
+    eye.swapchain.wait_image(xr::Duration::INFINITE).map_err(|err| format!("status wait: {err}"))?;
+    renderer.draw(eye.images[index as usize], eye.width, eye.height, "OpenLink", &lines);
+    eye.swapchain.release_image().map_err(|err| format!("status release: {err}"))?;
+
+    Ok(panel_layer(eye, space))
+}
+
+/// Draws the launcher list into the floating panel and returns it as a composition layer.
+fn render_menu_layer<'a>(
+    eye: &'a mut Eye,
+    renderer: &mut StatusRenderer,
+    space: &'a xr::Space,
+    items: &[String],
+    selected: usize,
+) -> Result<xr::CompositionLayerQuad<'a, xr::OpenGlEs>, String> {
+    let index = eye.swapchain.acquire_image().map_err(|err| format!("menu acquire: {err}"))?;
+    eye.swapchain.wait_image(xr::Duration::INFINITE).map_err(|err| format!("menu wait: {err}"))?;
+    renderer.draw_menu(
+        eye.images[index as usize],
+        eye.width,
+        eye.height,
+        "OpenLink launcher",
+        items,
+        selected,
+        "Stick: choose    Trigger: launch    Menu: close",
+    );
+    eye.swapchain.release_image().map_err(|err| format!("menu release: {err}"))?;
+
+    Ok(panel_layer(eye, space))
+}
+
+/// The quad in front of the user that the panel is drawn on.
+fn panel_layer<'a>(eye: &'a Eye, space: &'a xr::Space) -> xr::CompositionLayerQuad<'a, xr::OpenGlEs> {
+    let mut pose = xr::Posef::IDENTITY;
+    pose.position = xr::Vector3f { x: 0.0, y: 1.4, z: -1.5 };
+    let image_rect = xr::Rect2Di {
+        offset: xr::Offset2Di { x: 0, y: 0 },
+        extent: xr::Extent2Di { width: eye.width, height: eye.height },
+    };
+    xr::CompositionLayerQuad::new()
+        .space(space)
+        .pose(pose)
+        .size(xr::Extent2Df { width: 1.4, height: 0.7 })
+        .sub_image(xr::SwapchainSubImage::new().swapchain(&eye.swapchain).image_rect(image_rect))
 }
 
 fn create_eye(session: &xr::Session<xr::OpenGlEs>, (width, height): (i32, i32)) -> Result<Eye, String> {

@@ -2,6 +2,7 @@
 //! prediction), plus controller input and haptics.
 
 use openlink_client::TrackingSource;
+use crate::launcher::LauncherRef;
 use crate::play_space::{self, PlayOrigin};
 use openlink_protocol::{
     buttons, Batteries, ControllerInput, ControllerModel, ControllerState, HapticPulse, HeadsetInfo, Motion, MotionFlags,
@@ -136,6 +137,8 @@ pub struct XrTracking {
     pub lost_hmd: (u32, Option<std::time::Instant>),
     /// For reading the headset battery through JNI.
     pub app: android_activity::AndroidApp,
+    /// The launcher menu, shared with the render loop and the client thread.
+    pub launcher: LauncherRef,
 }
 
 impl XrTracking {
@@ -185,6 +188,38 @@ impl XrTracking {
             thumbstick: [stick.x, stick.y],
         };
         Some(ControllerState { motion, input })
+    }
+
+    /// Reads the launcher's controls: left menu toggles it, right stick moves the selection and
+    /// the right trigger launches it. The render loop turns these edges into a selection.
+    fn poll_launcher(&mut self) {
+        let s = &self.session;
+        let a = &self.actions;
+        let menu = a.menu_click.state(s, a.hands[0]).map(|st| st.current_state).unwrap_or(false);
+        let trigger = a.trigger.state(s, a.hands[1]).map(|st| st.current_state).unwrap_or(0.0) > 0.5;
+        let stick = a.stick.state(s, a.hands[1]).map(|st| st.current_state).unwrap_or_default();
+        let mut l = self.launcher.lock().unwrap();
+        if menu && !l.menu_down {
+            l.open = !l.open;
+        }
+        l.menu_down = menu;
+        let dir = if stick.y < -0.5 {
+            1
+        } else if stick.y > 0.5 {
+            -1
+        } else {
+            0
+        };
+        if l.open {
+            if dir != 0 && l.stick_dir == 0 {
+                l.navigate += dir;
+            }
+            if trigger && !l.trigger_down {
+                l.activate = true;
+            }
+        }
+        l.stick_dir = dir;
+        l.trigger_down = trigger;
     }
 }
 
@@ -243,11 +278,16 @@ impl TrackingSource for XrTracking {
         self.info.clone()
     }
 
+    fn take_launch(&mut self) -> Option<u32> {
+        self.launcher.lock().unwrap().pending_launch.take()
+    }
+
     fn sample(&mut self, time_ns: i64) -> TrackingSample {
         self.follow_origin();
         let t = self.xr_time(time_ns);
         // Fails harmlessly (not focused) while the app is in the background.
         let _ = self.session.sync_actions(&[xr::ActiveActionSet::new(&self.actions.set)]);
+        self.poll_launcher();
         let horizon_ns = HEAD_HORIZON_US.load(Ordering::Relaxed) as i64 * 1000;
         // Orientation is predicted the whole way; the display's reprojection absorbs what is
         // left. Position only a little: extrapolated head translation turns every small

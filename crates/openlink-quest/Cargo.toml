@@ -16,6 +16,7 @@ log.workspace = true
 glam.workspace = true
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
+font8x8 = "0.3.1"
 ndk = { version = "0.9", features = ["audio", "media", "api-level-30", "nativewindow"] }
 ndk-sys = "0.6"
 openxr = { version = "0.22", features = ["loaded"] }

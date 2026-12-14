@@ -48,6 +48,10 @@ pub trait TrackingSource {
     fn play_area(&mut self) -> Option<PlayArea> {
         None
     }
+    /// A shortcut id the launcher chose since the last sample, to send to the PC.
+    fn take_launch(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 /// How often the battery and controllers are reported. They change slowly, and resending
@@ -278,6 +282,9 @@ impl Client {
                     .sock
                     .send(&proto::encode(&HeadsetMessage::Tracking { seq, sample }));
                 seq = seq.wrapping_add(1);
+                if let Some(id) = source.take_launch() {
+                    let _ = self.launch_shortcut(id);
+                }
                 let status_due = last_status.is_none_or(|t| t.elapsed() >= STATUS_PERIOD);
                 // A recentre moves the boundary in tracking space: send that straight away.
                 let play_area = source.play_area();
