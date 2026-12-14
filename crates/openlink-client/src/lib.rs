@@ -64,6 +64,8 @@ pub struct ClientState {
     pub video_overflow: u64,
     /// When the server last asked for the headset's log ([`ServerMessage::LogCapture`]).
     pub log_capture: Option<Instant>,
+    /// The PC's launchable shortcuts, for the headset's game launcher.
+    pub shortcuts: Vec<proto::Shortcut>,
 }
 
 impl ClientState {
@@ -174,6 +176,10 @@ impl Client {
                             }
                             st.log_capture = active.then(Instant::now);
                         }
+                        Ok(ServerMessage::Shortcuts(list)) => {
+                            log::info!("desktop offered {} shortcut(s)", list.len());
+                            rx_state.lock().unwrap().shortcuts = list;
+                        }
                         Ok(ServerMessage::Disconnect) => {
                             log::info!("server closed the session");
                             let mut st = rx_state.lock().unwrap();
@@ -240,6 +246,12 @@ impl Client {
 
     pub fn server(&self) -> SocketAddr {
         self.server
+    }
+
+    /// Ask the desktop app to launch the shortcut with this id.
+    pub fn launch_shortcut(&self, id: u32) -> std::io::Result<()> {
+        self.sock.send(&proto::encode(&HeadsetMessage::LaunchShortcut { id }))?;
+        Ok(())
     }
 
     /// Run until `stop` is set: say Hello until welcomed, then stream tracking at `rate_hz`.
