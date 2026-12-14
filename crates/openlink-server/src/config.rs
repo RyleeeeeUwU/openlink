@@ -44,6 +44,65 @@ impl HotspotBand {
     }
 }
 
+/// The desktop window's colour scheme. The pride themes are dark, tinted with each flag's
+/// colours; their status dots fade through the flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+    Transgender,
+    Lesbian,
+    Gay,
+    Bisexual,
+    Pansexual,
+    Asexual,
+    Aromantic,
+    Nonbinary,
+    Genderfluid,
+    Intersex,
+    Genderqueer,
+    Femboy,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 14] = [
+        Theme::Dark,
+        Theme::Light,
+        Theme::Transgender,
+        Theme::Lesbian,
+        Theme::Gay,
+        Theme::Bisexual,
+        Theme::Pansexual,
+        Theme::Asexual,
+        Theme::Aromantic,
+        Theme::Nonbinary,
+        Theme::Genderfluid,
+        Theme::Intersex,
+        Theme::Genderqueer,
+        Theme::Femboy,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Dark => "Dark",
+            Theme::Light => "Light",
+            Theme::Transgender => "Transgender",
+            Theme::Lesbian => "Lesbian",
+            Theme::Gay => "Gay (rainbow)",
+            Theme::Bisexual => "Bisexual",
+            Theme::Pansexual => "Pansexual",
+            Theme::Asexual => "Asexual",
+            Theme::Aromantic => "Aromantic",
+            Theme::Nonbinary => "Nonbinary",
+            Theme::Genderfluid => "Genderfluid",
+            Theme::Intersex => "Intersex",
+            Theme::Genderqueer => "Genderqueer",
+            Theme::Femboy => "Femboy",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -89,6 +148,8 @@ pub struct Settings {
     /// headset. Made once (see [`Settings::load`]) and kept, so the headset remembers the
     /// network.
     pub hotspot_password: String,
+    /// The desktop window's colour scheme.
+    pub theme: Theme,
 }
 
 impl Default for Settings {
@@ -112,6 +173,7 @@ impl Default for Settings {
             hotspot_band: HotspotBand::FiveGHz,
             hotspot_adapter: String::new(),
             hotspot_password: String::new(),
+            theme: Theme::Dark,
         }
     }
 }
@@ -200,5 +262,11 @@ mod tests {
         assert_eq!(a.len(), 10);
         assert!(a.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn old_settings_without_a_theme_are_dark() {
+        let settings: super::Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.theme, super::Theme::Dark);
     }
 }

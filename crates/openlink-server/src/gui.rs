@@ -1,6 +1,6 @@
 //! The desktop window.
 
-use crate::config::{CodecPreference, ConnectionMode, HotspotBand, Settings};
+use crate::config::{CodecPreference, ConnectionMode, HotspotBand, Settings, Theme};
 use crate::logcapture::{LogCapture, Phase};
 use crate::session::{Status, UsbLink};
 use crate::stats_window::StatsWindow;
@@ -361,6 +361,18 @@ impl App {
         let saved_rate = self.settings.lock().unwrap().refresh_rate;
         self.draft.refresh_rate = saved_rate;
         let d = &mut self.draft;
+        ui.heading("Appearance");
+        egui::Grid::new("appearance").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+            ui.label("Theme");
+            egui::ComboBox::from_id_salt("theme").selected_text(d.theme.label()).show_ui(ui, |ui| {
+                for theme in Theme::ALL {
+                    ui.selectable_value(&mut d.theme, theme, theme.label());
+                }
+            });
+            ui.end_row();
+        });
+        ui.separator();
+
         ui.heading("Video");
         egui::Grid::new("video")
             .num_columns(2)
@@ -596,6 +608,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        apply_theme(&ctx, self.draft.theme);
         let status = self.status.lock().unwrap().clone();
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -608,7 +621,15 @@ impl eframe::App for App {
         // Status comes from other threads; poll at a gentle rate, or smoothly enough for the
         // audio meters while they can move.
         let fast = status.audio.speakers || status.audio.microphone;
-        ctx.request_repaint_after(Duration::from_millis(if fast { 33 } else { 250 }));
+        let after = if fast {
+            33
+        } else if flag_colors(self.draft.theme).is_some() {
+            // The status dots fade through the flag; 20 fps is smooth enough and cheap.
+            50
+        } else {
+            250
+        };
+        ctx.request_repaint_after(Duration::from_millis(after));
     }
 }
 
@@ -692,15 +713,43 @@ fn hotspot_ui(
 }
 
 fn dot(ui: &mut egui::Ui, ok: bool, text: &str) {
-    let color = if ok {
-        egui::Color32::from_rgb(0x3f, 0xb9, 0x50)
-    } else {
+    let theme = ui
+        .ctx()
+        .data(|d| d.get_temp::<Theme>(egui::Id::unique("openlink_theme")))
+        .unwrap_or_default();
+    let color = if !ok {
         ui.visuals().weak_text_color()
+    } else if let Some(flag) = flag_colors(theme) {
+        flag_color(flag, ui.input(|i| i.time))
+    } else {
+        egui::Color32::from_rgb(0x3f, 0xb9, 0x50)
     };
     ui.horizontal(|ui| {
         crate::stats_window::marker(ui, crate::stats_window::Marker::Circle, color);
         ui.label(text);
     });
+}
+
+/// One colour of `colors`, faded from one to the next over `time` seconds (8 s per cycle).
+fn flag_color(colors: &[egui::Color32], time: f64) -> egui::Color32 {
+    use egui::Color32;
+
+    if colors.is_empty() {
+        return Color32::WHITE;
+    }
+    let phase = (time / 8.0).rem_euclid(1.0) * colors.len() as f64;
+    let i = phase as usize % colors.len();
+    let f = phase.fract() as f32;
+    let (a, b) = (colors[i], colors[(i + 1) % colors.len()]);
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * f) as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// `a` faded `t` (0..1) toward `b`.
+fn blend(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
+    egui::Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
 /// A horizontal level meter for a peak `level` (0..1), on a -60..0 dBFS scale. Empty when the
@@ -735,4 +784,142 @@ fn codec_label(c: CodecPreference) -> &'static str {
         CodecPreference::Fixed(Codec::H265) => "HEVC (H.265)",
         CodecPreference::Fixed(Codec::H264) => "H.264",
     }
+}
+
+/// Applies the chosen theme to the whole window (and the statistics window it opens).
+fn apply_theme(ctx: &egui::Context, theme: Theme) {
+    ctx.set_visuals(match theme {
+        Theme::Dark => egui::Visuals::dark(),
+        Theme::Light => egui::Visuals::light(),
+        _ => flag_visuals(flag_colors(theme).unwrap_or(&TRANS)),
+    });
+    // The status dots read this to know whether to cycle the flag colours.
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("openlink_theme"), theme));
+}
+
+const TRANS: [egui::Color32; 5] = [
+    egui::Color32::from_rgb(91, 206, 250),
+    egui::Color32::from_rgb(245, 169, 184),
+    egui::Color32::WHITE,
+    egui::Color32::from_rgb(245, 169, 184),
+    egui::Color32::from_rgb(91, 206, 250),
+];
+const LESBIAN: [egui::Color32; 5] = [
+    egui::Color32::from_rgb(214, 41, 0),
+    egui::Color32::from_rgb(255, 154, 86),
+    egui::Color32::WHITE,
+    egui::Color32::from_rgb(212, 97, 166),
+    egui::Color32::from_rgb(165, 0, 98),
+];
+const GAY: [egui::Color32; 6] = [
+    egui::Color32::from_rgb(228, 3, 3),
+    egui::Color32::from_rgb(255, 140, 0),
+    egui::Color32::from_rgb(255, 237, 0),
+    egui::Color32::from_rgb(0, 128, 38),
+    egui::Color32::from_rgb(36, 64, 142),
+    egui::Color32::from_rgb(115, 41, 130),
+];
+const BISEXUAL: [egui::Color32; 3] = [
+    egui::Color32::from_rgb(214, 2, 112),
+    egui::Color32::from_rgb(155, 79, 150),
+    egui::Color32::from_rgb(0, 56, 168),
+];
+const PANSEXUAL: [egui::Color32; 3] = [
+    egui::Color32::from_rgb(255, 33, 140),
+    egui::Color32::from_rgb(255, 216, 0),
+    egui::Color32::from_rgb(33, 177, 255),
+];
+const ASEXUAL: [egui::Color32; 4] = [
+    egui::Color32::BLACK,
+    egui::Color32::from_rgb(163, 163, 163),
+    egui::Color32::WHITE,
+    egui::Color32::from_rgb(128, 0, 128),
+];
+const AROMANTIC: [egui::Color32; 5] = [
+    egui::Color32::from_rgb(61, 165, 66),
+    egui::Color32::from_rgb(167, 211, 121),
+    egui::Color32::WHITE,
+    egui::Color32::from_rgb(169, 169, 169),
+    egui::Color32::BLACK,
+];
+const NONBINARY: [egui::Color32; 4] = [
+    egui::Color32::from_rgb(255, 244, 48),
+    egui::Color32::WHITE,
+    egui::Color32::from_rgb(156, 89, 209),
+    egui::Color32::BLACK,
+];
+const GENDERFLUID: [egui::Color32; 5] = [
+    egui::Color32::from_rgb(255, 117, 162),
+    egui::Color32::WHITE,
+    egui::Color32::from_rgb(190, 24, 214),
+    egui::Color32::BLACK,
+    egui::Color32::from_rgb(51, 62, 189),
+];
+const INTERSEX: [egui::Color32; 3] = [
+    egui::Color32::from_rgb(255, 216, 0),
+    egui::Color32::from_rgb(122, 2, 170),
+    egui::Color32::from_rgb(255, 216, 0),
+];
+const GENDERQUEER: [egui::Color32; 3] = [
+    egui::Color32::from_rgb(181, 126, 220),
+    egui::Color32::WHITE,
+    egui::Color32::from_rgb(74, 129, 35),
+];
+/// Hyfetch's `femboy` preset, as it prints it.
+const FEMBOY: [egui::Color32; 4] = [
+    egui::Color32::from_rgb(221, 117, 178),
+    egui::Color32::from_rgb(228, 175, 205),
+    egui::Color32::from_rgb(254, 254, 254),
+    egui::Color32::from_rgb(87, 206, 248),
+];
+
+/// The flag's stripes for a pride theme, `None` for the plain ones.
+fn flag_colors(theme: Theme) -> Option<&'static [egui::Color32]> {
+    match theme {
+        Theme::Dark | Theme::Light => None,
+        Theme::Transgender => Some(&TRANS),
+        Theme::Lesbian => Some(&LESBIAN),
+        Theme::Gay => Some(&GAY),
+        Theme::Bisexual => Some(&BISEXUAL),
+        Theme::Pansexual => Some(&PANSEXUAL),
+        Theme::Asexual => Some(&ASEXUAL),
+        Theme::Aromantic => Some(&AROMANTIC),
+        Theme::Nonbinary => Some(&NONBINARY),
+        Theme::Genderfluid => Some(&GENDERFLUID),
+        Theme::Intersex => Some(&INTERSEX),
+        Theme::Genderqueer => Some(&GENDERQUEER),
+        Theme::Femboy => Some(&FEMBOY),
+    }
+}
+
+/// A dark egui theme tinted with a flag's colours: dark enough to read comfortably, with the
+/// flag on the controls and selections.
+fn flag_visuals(colors: &[egui::Color32]) -> egui::Visuals {
+    use egui::{Color32, Stroke};
+
+    let accent = colors.first().copied().unwrap_or(Color32::LIGHT_BLUE);
+    let accent2 = colors.get(colors.len() / 2).copied().unwrap_or(accent);
+    let base = Color32::from_rgb(18, 16, 24);
+    let panel = Color32::from_rgb(22, 20, 29);
+    let text = Color32::from_rgb(237, 234, 242);
+
+    let mut v = egui::Visuals::dark();
+    v.dark_mode = true;
+    v.override_text_color = Some(text);
+    v.panel_fill = panel;
+    v.window_fill = blend(base, accent, 0.06);
+    v.extreme_bg_color = blend(base, accent, 0.10);
+    v.faint_bg_color = blend(base, accent2, 0.08);
+    v.selection.bg_fill = blend(base, accent, 0.65);
+    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.hyperlink_color = blend(accent2, Color32::WHITE, 0.25);
+    v.widgets.noninteractive.bg_fill = blend(panel, accent, 0.10);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text);
+    v.widgets.inactive.bg_fill = blend(panel, accent, 0.18);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, text);
+    v.widgets.hovered.bg_fill = blend(panel, accent2, 0.32);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    v.widgets.active.bg_fill = blend(panel, accent, 0.55);
+    v.widgets.active.fg_stroke = Stroke::new(2.0, Color32::WHITE);
+    v
 }
