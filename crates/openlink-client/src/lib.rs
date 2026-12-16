@@ -83,7 +83,7 @@ impl ClientState {
 /// Frames waiting for the decoder. More than this and the oldest are of no use anyway.
 const VIDEO_QUEUE: usize = 4;
 /// Reserve the game audio buffer keeps against Wi-Fi jitter, on top of what the jitter needs.
-const SPEAKER_MARGIN_MS: u32 = 10;
+const SPEAKER_MARGIN_MS: u32 = 30;
 
 pub struct Client {
     sock: UdpSocket,

@@ -172,7 +172,7 @@ struct Shared {
 /// How long an IDR asked of the encoder may take to go out before a new loss report asks
 /// again anyway (the encoder normally answers within a frame or two; this only covers a
 /// request the video pipeline dropped, e.g. while no headset address was known).
-const IDR_PENDING_TIMEOUT: Duration = Duration::from_millis(250);
+const IDR_PENDING_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Frames an IDR request may be behind the last IDR sent and still be answered by it. Further
 /// behind is a restarted frame count (a new video pipeline), not an old request.
