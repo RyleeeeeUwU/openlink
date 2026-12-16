@@ -20,6 +20,8 @@ pub struct Launcher {
     pub(crate) menu_down: bool,
     pub(crate) trigger_down: bool,
     pub(crate) stick_dir: i32,
+    /// When the menu button was last pressed, to tell a single from a double click.
+    pub(crate) last_menu: Option<std::time::Instant>,
 }
 
 pub type LauncherRef = Arc<Mutex<Launcher>>;

@@ -9,11 +9,16 @@ use openlink_protocol::{
     PlayArea, Pose, TrackingSample,
 };
 use openxr as xr;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HANDS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
+
+/// Debug: the last compressed input state per hand, to log only changes.
+static LAST_INPUT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// Debug: the last `grip.is_active` per hand (`u32::MAX` = never logged).
+static LAST_ACTIVE: [AtomicU32; 2] = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
 
 /// How far ahead (microseconds) the head is sampled: SteamVR does not predict the head (the
 /// driver hands it over without velocity), so the headset's runtime predicts it to when the
@@ -157,7 +162,12 @@ impl XrTracking {
         let s = &self.session;
         let path = self.actions.hands[hand];
         let a = &self.actions;
-        if !a.grip.is_active(s, path).unwrap_or(false) {
+        let active = a.grip.is_active(s, path).unwrap_or(false);
+        let was_active = LAST_ACTIVE[hand].swap(active as u32, Ordering::Relaxed);
+        if was_active != active as u32 {
+            log::info!("controller {hand}: active={active}");
+        }
+        if !active {
             return None;
         }
         let motion = relate(&self.grips[hand], &self.play, t);
@@ -187,6 +197,21 @@ impl XrTracking {
             grip,
             thumbstick: [stick.x, stick.y],
         };
+        // Debug: one line per change of buttons, trigger half-press, grip half-press or stick.
+        let flags = input.buttons
+            | if input.trigger > 0.5 { 1 << 31 } else { 0 }
+            | if input.grip > 0.5 { 1 << 30 } else { 0 }
+            | if input.thumbstick != [0.0, 0.0] { 1 << 29 } else { 0 };
+        let previous = LAST_INPUT[hand].swap(flags, Ordering::Relaxed);
+        if flags != previous {
+            log::info!(
+                "controller {hand}: buttons {:#x}, trigger {:.2}, grip {:.2}, stick {:?}",
+                input.buttons,
+                input.trigger,
+                input.grip,
+                input.thumbstick
+            );
+        }
         Some(ControllerState { motion, input })
     }
 
@@ -200,7 +225,18 @@ impl XrTracking {
         let stick = a.stick.state(s, a.hands[1]).map(|st| st.current_state).unwrap_or_default();
         let mut l = self.launcher.lock().unwrap();
         if menu && !l.menu_down {
-            l.open = !l.open;
+            let now = std::time::Instant::now();
+            match l.last_menu {
+                Some(t) if now.duration_since(t) <= std::time::Duration::from_millis(350) => {
+                    l.open = !l.open;
+                    l.last_menu = None;
+                    log::info!("launcher: double menu click, open={}", l.open);
+                }
+                _ => {
+                    l.last_menu = Some(now);
+                    log::info!("launcher: single menu click");
+                }
+            }
         }
         l.menu_down = menu;
         let dir = if stick.y < -0.5 {
