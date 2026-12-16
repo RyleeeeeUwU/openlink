@@ -477,6 +477,14 @@ impl StreamConfig {
 // headset <-> server
 // ------------------------------------------------------------------------------------------------
 
+/// One launchable shortcut the PC offers the headset's game launcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shortcut {
+    /// Stable for as long as the shortcut files do not change; the headset sends it back.
+    pub id: u32,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HeadsetMessage {
     Hello(HeadsetInfo),
@@ -495,6 +503,10 @@ pub enum HeadsetMessage {
     /// The controllers actually in use (left, right), `None` while a hand has none. Sent every
     /// few seconds like [`HeadsetMessage::Battery`].
     Controllers([Option<ControllerModel>; 2]),
+    /// The headset's launcher asks the PC to launch shortcut `id`.
+    LaunchShortcut {
+        id: u32,
+    },
     /// Video frames were lost; the server should send an IDR. `frame` is the newest frame the
     /// headset has seen (lost, or dropped waiting for the IDR). Sent for every such frame: the
     /// server ignores those older than an IDR it has already sent or is about to send.
@@ -589,6 +601,9 @@ pub enum ServerMessage {
     LogCapture {
         active: bool,
     },
+    /// The PC's launchable shortcuts, sent after [`ServerMessage::Welcome`] and resent
+    /// periodically so a lost datagram only delays the launcher.
+    Shortcuts(Vec<Shortcut>),
     Disconnect,
 }
 

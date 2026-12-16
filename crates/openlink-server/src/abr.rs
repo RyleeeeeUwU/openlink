@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 
 /// Parity, in percent of a frame's datagrams, on a clean link and at most.
-pub const FEC_BASE_PERCENT: u8 = 5;
+pub const FEC_BASE_PERCENT: u8 = 10;
 pub const FEC_MAX_PERCENT: u8 = 40;
 
 /// The lowest bitrate adaptation goes to, as a fraction of the setting: below this the

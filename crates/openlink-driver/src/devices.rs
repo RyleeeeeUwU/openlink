@@ -419,6 +419,11 @@ unsafe extern "C" fn ctrl_activate(this: *mut c_void, id: u32) -> EVRInitError {
                 b(c"/input/b/touch"),
             ),
         };
+        // The generic HMD legacy binding asks for /user/head/proximity; without it SteamVR
+        // logs an invalid input type for every app that loads the binding. We have no wear
+        // sensor, and an active HMD is in use as far as the dashboard is concerned.
+        let proximity = h.create_bool(c, c"/proximity");
+        h.update_bool(proximity, true, 0.0);
         let handles = ControllerHandles {
             ax_click,
             ax_touch,
@@ -436,8 +441,12 @@ unsafe extern "C" fn ctrl_activate(this: *mut c_void, id: u32) -> EVRInitError {
             grip_touch: b(c"/input/grip/touch"),
             thumbrest_touch: b(c"/input/thumbrest/touch"),
             haptic: h.create_haptic(c, c"/output/haptic"),
-            proximity: b(c"/proximity"),
+            proximity,
         };
+        // The generic HMD legacy binding asks for /user/head/proximity; without it SteamVR
+        // logs an invalid input type for every app that loads the binding. We have no wear
+        // sensor, and an active HMD is in use as far as the dashboard is concerned.
+        h.update_bool(proximity, true, 0.0);
         *s.controllers[hand as usize].handles.lock().unwrap() = Some(handles);
         s.controllers[hand as usize].id.store(id, Ordering::Release);
         h.pose_updated(id, &DriverPose_t::disconnected());

@@ -24,6 +24,7 @@ mod hotspot;
 mod logbuf;
 mod logcapture;
 mod session;
+mod shortcuts;
 mod stats;
 mod stats_window;
 #[cfg(target_os = "linux")]

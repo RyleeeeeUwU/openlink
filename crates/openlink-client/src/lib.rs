@@ -48,6 +48,10 @@ pub trait TrackingSource {
     fn play_area(&mut self) -> Option<PlayArea> {
         None
     }
+    /// A shortcut id the launcher chose since the last sample, to send to the PC.
+    fn take_launch(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 /// How often the battery and controllers are reported. They change slowly, and resending
@@ -64,6 +68,8 @@ pub struct ClientState {
     pub video_overflow: u64,
     /// When the server last asked for the headset's log ([`ServerMessage::LogCapture`]).
     pub log_capture: Option<Instant>,
+    /// The PC's launchable shortcuts, for the headset's game launcher.
+    pub shortcuts: Vec<proto::Shortcut>,
 }
 
 impl ClientState {
@@ -77,7 +83,7 @@ impl ClientState {
 /// Frames waiting for the decoder. More than this and the oldest are of no use anyway.
 const VIDEO_QUEUE: usize = 4;
 /// Reserve the game audio buffer keeps against Wi-Fi jitter, on top of what the jitter needs.
-const SPEAKER_MARGIN_MS: u32 = 10;
+const SPEAKER_MARGIN_MS: u32 = 30;
 
 pub struct Client {
     sock: UdpSocket,
@@ -174,6 +180,10 @@ impl Client {
                             }
                             st.log_capture = active.then(Instant::now);
                         }
+                        Ok(ServerMessage::Shortcuts(list)) => {
+                            log::info!("desktop offered {} shortcut(s)", list.len());
+                            rx_state.lock().unwrap().shortcuts = list;
+                        }
                         Ok(ServerMessage::Disconnect) => {
                             log::info!("server closed the session");
                             let mut st = rx_state.lock().unwrap();
@@ -242,6 +252,12 @@ impl Client {
         self.server
     }
 
+    /// Ask the desktop app to launch the shortcut with this id.
+    pub fn launch_shortcut(&self, id: u32) -> std::io::Result<()> {
+        self.sock.send(&proto::encode(&HeadsetMessage::LaunchShortcut { id }))?;
+        Ok(())
+    }
+
     /// Run until `stop` is set: say Hello until welcomed, then stream tracking at `rate_hz`.
     pub fn run(&mut self, source: &mut impl TrackingSource, rate_hz: f64, stop: &AtomicBool) {
         let period = Duration::from_secs_f64(1.0 / rate_hz);
@@ -266,6 +282,9 @@ impl Client {
                     .sock
                     .send(&proto::encode(&HeadsetMessage::Tracking { seq, sample }));
                 seq = seq.wrapping_add(1);
+                if let Some(id) = source.take_launch() {
+                    let _ = self.launch_shortcut(id);
+                }
                 let status_due = last_status.is_none_or(|t| t.elapsed() >= STATUS_PERIOD);
                 // A recentre moves the boundary in tracking space: send that straight away.
                 let play_area = source.play_area();

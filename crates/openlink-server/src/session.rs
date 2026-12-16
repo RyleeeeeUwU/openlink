@@ -15,8 +15,8 @@ use openlink_protocol::{
     audio::{self, JitterBuffer},
     clock::{ClockSample, ClockSync},
     time::monotonic_ns,
-    Batteries, Codec, FromDriver, HeadsetInfo, HeadsetMessage, HeadsetVideoStats, ServerMessage, StreamConfig,
-    ToDriver,
+    Batteries, Codec, FromDriver, HeadsetInfo, HeadsetMessage, HeadsetVideoStats, ServerMessage, Shortcut,
+    StreamConfig, ToDriver,
 };
 use openlink_protocol::net::CloneSocket;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -38,6 +38,11 @@ const SETTINGS_POLL: Duration = Duration::from_millis(100);
 /// How often the headset is reminded that logs are being gathered
 /// ([`ServerMessage::LogCapture`]; it stops after `LOG_CAPTURE_TIMEOUT` without one).
 const LOG_CAPTURE_REPEAT: Duration = Duration::from_secs(1);
+/// How often the shortcut list is resent while a headset is connected.
+const SHORTCUT_REPEAT: Duration = Duration::from_secs(5);
+/// Shortcuts per message and bytes per name, so the list stays one datagram.
+const MAX_SHORTCUTS: usize = 16;
+const MAX_SHORTCUT_NAME_BYTES: usize = 32;
 /// Reserve the microphone buffer keeps against Wi-Fi jitter, on top of what the jitter needs.
 /// Much more than the game audio's: the headset's Wi-Fi uplink is burstier than its downlink
 /// (power saving holds its packets back for tens of milliseconds), and with 10 ms every such
@@ -167,7 +172,7 @@ struct Shared {
 /// How long an IDR asked of the encoder may take to go out before a new loss report asks
 /// again anyway (the encoder normally answers within a frame or two; this only covers a
 /// request the video pipeline dropped, e.g. while no headset address was known).
-const IDR_PENDING_TIMEOUT: Duration = Duration::from_millis(250);
+const IDR_PENDING_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Frames an IDR request may be behind the last IDR sent and still be answered by it. Further
 /// behind is a restarted frame count (a new video pipeline), not an old request.
@@ -486,6 +491,24 @@ fn welcome(
     }
 }
 
+/// The launcher list as the headset gets it, capped so it fits one datagram.
+fn shortcut_list() -> Vec<Shortcut> {
+    crate::shortcuts::scan()
+        .into_iter()
+        .take(MAX_SHORTCUTS)
+        .map(|entry| {
+            let mut name = String::new();
+            for c in entry.name.chars() {
+                if name.len() + c.len_utf8() > MAX_SHORTCUT_NAME_BYTES {
+                    break;
+                }
+                name.push(c);
+            }
+            Shortcut { id: entry.id, name }
+        })
+        .collect()
+}
+
 fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
     let mut buf = [0u8; 2048];
     // The connected headset's `Hello`, to work its stream out again when settings change.
@@ -506,6 +529,7 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
     });
     let mut last_ping = Instant::now();
     let (mut log_capture_sent, mut last_log_capture) = (false, Instant::now());
+    let mut last_shortcuts: Option<Instant> = None;
     let mut rate_window = (Instant::now(), 0u32);
     let mut latency = LatencyMeter::default();
     let stats = shared.status.lock().unwrap().stats.clone();
@@ -628,6 +652,11 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
             }
             let cfg = stream_config(&shared.settings.lock().unwrap(), info);
             welcome(shared, &sock, &driver_sock, from, info, cfg);
+            if last_shortcuts.is_none_or(|t| t.elapsed() >= SHORTCUT_REPEAT) {
+                let list = shortcut_list();
+                let _ = sock.send_to(&proto::encode(&ServerMessage::Shortcuts(list)), from);
+                last_shortcuts = Some(Instant::now());
+            }
             hello = Some(info.clone());
             last_welcome = Instant::now();
             last_rx = Instant::now();
@@ -771,6 +800,11 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
                 }
             }
             HeadsetMessage::Log { stream, seq, text } => crate::logcapture::headset_log(stream, seq, &text),
+            HeadsetMessage::LaunchShortcut { id } => {
+                if let Err(e) = crate::shortcuts::launch(id) {
+                    log::warn!("cannot launch shortcut {id}: {e}");
+                }
+            }
             HeadsetMessage::Disconnect => {
                 log::info!("headset {from} disconnected");
                 disconnect(shared, &driver_sock, &mut clock);
