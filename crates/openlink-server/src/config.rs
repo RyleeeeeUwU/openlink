@@ -148,6 +148,14 @@ pub struct Settings {
     /// headset. Made once (see [`Settings::load`]) and kept, so the headset remembers the
     /// network.
     pub hotspot_password: String,
+    /// Path where logs are saved between runs.
+    pub log_path: String,
+    /// Maximum refresh rate unlocked (0 = capped at 120 Hz, >0 allows higher)
+    pub unlocked_fps: f32,
+    /// Force a specific video codec regardless of auto-detection
+    pub force_codec: bool,
+    /// Minimum bitrate in Mbps to maintain even on good connections
+    pub bitrate_floor_mbps: u32,
     /// The desktop window's colour scheme.
     pub theme: Theme,
 }
@@ -173,6 +181,10 @@ impl Default for Settings {
             hotspot_band: HotspotBand::FiveGHz,
             hotspot_adapter: String::new(),
             hotspot_password: String::new(),
+            log_path: String::new(),
+            unlocked_fps: 0.0,
+            force_codec: false,
+            bitrate_floor_mbps: 50,
             theme: Theme::Dark,
         }
     }

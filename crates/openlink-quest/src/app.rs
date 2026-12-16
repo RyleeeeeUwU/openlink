@@ -415,6 +415,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             .get()
             .map(|c| c.state.lock().unwrap().shortcuts.clone())
             .unwrap_or_default();
+        let total_pages = (shortcuts.len() + LAUNCHER_ITEMS_PER_PAGE - 1) / LAUNCHER_ITEMS_PER_PAGE;
         let (menu_open, selected) = {
             let mut l = launcher.lock().unwrap();
             if shortcuts.is_empty() {
@@ -553,19 +554,27 @@ fn render_menu_layer<'a>(
     eye: &'a mut Eye,
     renderer: &mut StatusRenderer,
     space: &'a xr::Space,
+    launcher: &crate::launcher::Launcher,
     items: &[String],
     selected: usize,
 ) -> Result<xr::CompositionLayerQuad<'a, xr::OpenGlEs>, String> {
     let index = eye.swapchain.acquire_image().map_err(|err| format!("menu acquire: {err}"))?;
     eye.swapchain.wait_image(xr::Duration::INFINITE).map_err(|err| format!("menu wait: {err}"))?;
+    // Page indicator: show which page out of how many
+    let total_pages = (items.len() + LAUNCHER_ITEMS_PER_PAGE - 1) / LAUNCHER_ITEMS_PER_PAGE;
+    let page_label = if total_pages > 1 {
+        format!("Page {} of {}", launcher.page + 1, total_pages)
+    } else {
+        "".to_string()
+    };
     renderer.draw_menu(
         eye.images[index as usize],
         eye.width,
         eye.height,
-        "OpenLink launcher",
+        &format!("OpenLink launcher{}", page_label),
         items,
         selected,
-        "Stick: choose    Trigger: launch    Menu: close",
+        "Grip: prev page    Stick: choose    Trigger: launch    Menu: close",
     );
     eye.swapchain.release_image().map_err(|err| format!("menu release: {err}"))?;
 

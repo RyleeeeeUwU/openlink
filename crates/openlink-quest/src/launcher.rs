@@ -6,6 +6,8 @@
 
 use std::sync::{Arc, Mutex};
 
+const LAUNCHER_ITEMS_PER_PAGE: usize = 12; // 2 columns × 6 rows
+
 #[derive(Default)]
 pub struct Launcher {
     pub open: bool,
@@ -22,6 +24,12 @@ pub struct Launcher {
     pub(crate) stick_dir: i32,
     /// When the menu button was last pressed, to tell a single from a double click.
     pub(crate) last_menu: Option<std::time::Instant>,
+    /// Current page number (0-indexed), for paging through items in groups of LAUNCHER_ITEMS_PER_PAGE
+    pub page: usize,
+    /// Whether grip was pressed this frame (for page navigation)
+    pub(crate) grip_down: bool,
+    /// Whether grip was pressed last frame (for edge detection of page navigation)
+    pub(crate) grip_down_prev: bool,
 }
 
 pub type LauncherRef = Arc<Mutex<Launcher>>;
