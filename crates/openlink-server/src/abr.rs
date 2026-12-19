@@ -12,8 +12,11 @@
 use std::collections::VecDeque;
 
 /// Parity, in percent of a frame's datagrams, on a clean link and at most.
-pub const FEC_BASE_PERCENT: u8 = 5;
+pub const FEC_BASE_PERCENT: u8 = 10;
 pub const FEC_MAX_PERCENT: u8 = 40;
+/// Least parity for an IDR while error correction is on. It is the largest frame and the one
+/// that ends a freeze: over USB about half of them were lost too, each adding two frames.
+const FEC_IDR_PERCENT: u8 = 25;
 
 /// The lowest bitrate adaptation goes to, as a fraction of the setting: below this the
 /// picture is worse than an occasional loss.
@@ -65,6 +68,11 @@ impl Abr {
 
     pub fn fec_percent(&self) -> u8 {
         self.fec_percent
+    }
+
+    /// Parity for an IDR.
+    pub fn idr_fec_percent(&self) -> u8 {
+        if self.fec_percent == 0 { 0 } else { self.fec_percent.max(FEC_IDR_PERCENT) }
     }
 
     /// Takes a second's report. `max_bps` is the bitrate setting; `adaptive` and `fec` the
@@ -140,6 +148,7 @@ mod tests {
         }
         assert_eq!(a.bitrate_bps(), MAX);
         assert_eq!(a.fec_percent(), FEC_BASE_PERCENT);
+        assert_eq!(a.idr_fec_percent(), FEC_IDR_PERCENT);
     }
 
     #[test]
@@ -180,6 +189,7 @@ mod tests {
         a.update(Second { lost_frames: 2, shards_lost: 400, ..clean() }, MAX, false, false);
         assert_eq!(a.bitrate_bps(), MAX);
         assert_eq!(a.fec_percent(), 0);
+        assert_eq!(a.idr_fec_percent(), 0);
     }
 
     #[test]

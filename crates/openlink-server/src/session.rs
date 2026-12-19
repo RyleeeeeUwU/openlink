@@ -258,6 +258,11 @@ impl HeadsetLink {
         self.shared.abr.lock().unwrap().fec_percent()
     }
 
+    /// [`Self::fec_percent`] for an IDR.
+    pub fn idr_fec_percent(&self) -> u8 {
+        self.shared.abr.lock().unwrap().idr_fec_percent()
+    }
+
     /// What the connected headset streams; `None` while none is connected.
     pub fn stream_config(&self) -> Option<StreamConfig> {
         self.shared.stream.lock().unwrap().clone()

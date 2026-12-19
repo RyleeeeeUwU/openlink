@@ -9,7 +9,7 @@ use crate::presence::Presence;
 use crate::ovr::{k_unTrackedDeviceIndexInvalid, prop, DriverPose_t};
 use crate::state::{display_cache, shared, DisplayConfig};
 use openlink_protocol::{self as proto, time::monotonic_ns, FromDriver, Hand, ToDriver};
-use openlink_tracking::{controller_raw_from_grip, to_driver_pose, ControllerModel};
+use openlink_tracking::{controller_raw_from_grip, to_driver_pose, ControllerModel, SwingPredictor, PHOTON_SHARE};
 use openlink_protocol::net::CloneSocket;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +67,7 @@ fn run(socket: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; 2048];
     let mut last_tracking: Option<Instant> = None;
     let mut presence: [Presence; 2] = Default::default();
+    let mut swings: [SwingPredictor; 2] = Default::default();
     let mut last_heartbeat = Instant::now() - HEARTBEAT_EVERY;
     #[cfg(any(target_os = "linux", windows))]
     let mut stats = crate::stats::Sampler::default();
@@ -84,7 +85,7 @@ fn run(socket: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool>) {
         match socket.recv_from(&mut buf) {
             Ok((n, from)) if from.ip().is_loopback() => {
                 match proto::decode::<ToDriver>(&buf[..n]) {
-                    Ok(msg) => handle(msg, &mut last_tracking, &mut presence),
+                    Ok(msg) => handle(msg, &mut last_tracking, &mut presence, &mut swings),
                     Err(e) => log::warn!("bad datagram from server: {e}"),
                 }
             }
@@ -105,6 +106,7 @@ fn run(socket: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool>) {
             last_tracking = None;
             shared().tracking_active.store(false, Ordering::Release);
             presence.iter_mut().for_each(Presence::reset);
+            swings.iter_mut().for_each(SwingPredictor::reset);
             report_disconnected();
         }
     }
@@ -113,10 +115,12 @@ fn run(socket: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool>) {
 /// What SteamVR is told of the head's velocity (see the head in `handle`).
 const HMD_VELOCITY_SCALE: f64 = 0.01;
 
-/// Share of the measured photon latency controllers are predicted over.
-const CONTROLLER_PREDICTION: f64 = 0.6;
-
-fn handle(msg: ToDriver, last_tracking: &mut Option<Instant>, presence: &mut [Presence; 2]) {
+fn handle(
+    msg: ToDriver,
+    last_tracking: &mut Option<Instant>,
+    presence: &mut [Presence; 2],
+    swings: &mut [SwingPredictor; 2],
+) {
     let s = shared();
     match msg {
         ToDriver::HeadsetConnected(info) => {
@@ -172,6 +176,7 @@ fn handle(msg: ToDriver, last_tracking: &mut Option<Instant>, presence: &mut [Pr
         ToDriver::HeadsetDisconnected => {
             *last_tracking = None;
             presence.iter_mut().for_each(Presence::reset);
+            swings.iter_mut().for_each(SwingPredictor::reset);
             s.tracking_active.store(false, Ordering::Release);
             report_disconnected();
         }
@@ -207,6 +212,7 @@ fn handle(msg: ToDriver, last_tracking: &mut Option<Instant>, presence: &mut [Pr
                 }
                 let handles = *slot.handles.lock().unwrap();
                 let presence = &mut presence[hand as usize];
+                let swing = &mut swings[hand as usize];
                 match &sample.controllers[hand as usize] {
                     Some(c) if c.motion.flags.is_valid() => {
                         let off = controller_raw_from_grip(model[hand as usize], hand);
@@ -218,13 +224,13 @@ fn handle(msg: ToDriver, last_tracking: &mut Option<Instant>, presence: &mut [Pr
                             &s.prediction,
                         );
                         presence.seen(&st, &c.input, Instant::now());
-                        // SteamVR predicts to vsync only (SecondsFromVsyncToPhotons is 0): call the
-                        // sample older so it predicts towards the photons. Only part of the way:
-                        // swings decelerate, and linear extrapolation over the full latency
-                        // overshoots (swings looked wider than they were).
-                        let mut predicted = st;
-                        predicted.time_offset_s -=
-                            CONTROLLER_PREDICTION * s.photon_latency_us.load(Ordering::Acquire) as f64 * 1e-6;
+                        // SteamVR predicts to vsync only (SecondsFromVsyncToPhotons is 0): carry the
+                        // sample towards the photons here. Calling it older instead, so that
+                        // SteamVR did this part too, extrapolated with constant velocity: swings
+                        // decelerate, so they overshot or, over less of the latency, lagged.
+                        let horizon_s =
+                            PHOTON_SHARE * s.photon_latency_us.load(Ordering::Acquire) as f64 * 1e-6;
+                        let predicted = swing.predict(&st, sample.sample_time_ns, horizon_s);
                         h.pose_updated(id, &to_ovr_pose(&predicted));
                         if let Some(handles) = &handles {
                             devices::update_inputs(handles, &c.input, st.time_offset_s);
@@ -234,6 +240,7 @@ fn handle(msg: ToDriver, last_tracking: &mut Option<Instant>, presence: &mut [Pr
                     // a second) or not locatable: keep it where it was last seen, so SteamVR
                     // shows it resting, then in standby, instead of "not detected".
                     c => {
+                        swing.reset();
                         match presence.held() {
                             Some(held) => h.pose_updated(id, &to_ovr_pose(&held)),
                             None => h.pose_updated(id, &DriverPose_t::disconnected()),

@@ -60,6 +60,14 @@ snaps back. That is the floppy-saber feel.
    to its own photon time with its own model, exactly as it does for Index controllers. Poses go
    to `TrackedDevicePoseUpdated` from the link thread the moment they arrive, not on the next
    `RunFrame`.
+   SteamVR predicts to its vsync. From there to the photons (32 ms on a Quest 3 at 90 Hz over
+   USB) the driver carries the controllers itself, over 70% of the measured latency, with the
+   acceleration of the last 15 ms (`openlink-tracking`'s `SwingPredictor`). SteamVR assumes
+   constant velocity, which used to cover 60% of that latency: swings in Beat Saber felt less
+   responsive than over Link, and an extra frame of SteamVR prediction made them sloppier
+   instead. Simulated swings showed the same trade: 20 ms behind the hand at 60%; at 100%
+   12 ms, but overshooting by 40 degrees (p99) instead of 25. With the acceleration they trail
+   by 11 ms and overshoot by 20. These are simulations, not measurements on a headset.
 4. **Stale data holds still.** If a sample is more than 100 ms old (a Wi-Fi stall), velocities
    are zeroed so SteamVR holds the pose instead of extrapolating it across the room.
 5. **Head error is fixed on the headset.** Each frame carries the pose SteamVR rendered it with.
@@ -349,14 +357,28 @@ headset held a lock, so streaming looked fine one day and broken the next.
 
 ## Error correction and adaptive bitrate
 
-**Error correction.** A frame's datagrams (`protocol/src/video.rs`) go out in blocks of 48,
-each followed by its parity: a systematic Reed-Solomon erasure code over GF(2^8) with a Cauchy
+**Error correction.** A frame's datagrams (`protocol/src/video.rs`) form blocks of 48, each
+with its parity: a systematic Reed-Solomon erasure code over GF(2^8) with a Cauchy
 matrix (`protocol/src/fec.rs`), so any 48 of a block's datagrams rebuild it. Without parity, one
 lost datagram made the frame undecodable and every frame after it useless until an IDR, which
 is several times a normal frame and so often lost too on the link that lost the first one.
 The headset completes a block as soon as it has 48 of its datagrams and ignores parity that
 arrives after its frame is complete. Encoding is a few multiply-adds per byte from a
 64 KB table; rebuilding is Gauss-Jordan on at most a 20x20 matrix and only runs on loss.
+
+The blocks go out interleaved, all data before all parity, so a burst of lost datagrams is
+shared between them. Sent block after block, as at first, a burst of 4 in one block was beyond
+the 5% parity of a clean link (3 for 48), however little the rest of the frame had lost.
+
+**Freezes over USB.** In a 286 s log from a Quest 3 on the USB network link (160 Mbit/s, 90 Hz)
+the picture froze for 4-8 frames about every 10 seconds. Losses came with large frames: 1 of
+103 seconds whose largest frame was under 200 KB had one, against about a fifth of the others,
+and at 120 Hz (smaller frames) there was one in 30 s. The network stage grew by 16-18 us per KB, so the
+link drained at 450-490 Mbit/s while frames were sent at 1.2 Gbit/s: more than half of each
+waited in some buffer on the way (which one is not known), and the IDR sent to end the freeze, 1.7 times a normal
+frame, was itself lost about half the time. So over USB frames are paced at 450 Mbit/s
+(`video::pacing_bps`), IDRs carry at least 25% parity, and where the server picks the QP itself
+(`SoftRateControl`) they are encoded 3 QP coarser. Not yet confirmed on a headset.
 
 **Adaptive bitrate** (`server/src/abr.rs`). Once a second, from the headset's counters: a
 frame lost for good cuts the bitrate by a quarter; more than 3% of datagrams lost (even if all
@@ -366,7 +388,7 @@ seconds it rises 5% a second, up to the bitrate setting, and never goes below a 
 it. The encoder applies a new bitrate with a rate control command in the next frame's coding
 scope (`Encoder::set_bitrate`; with `SoftRateControl` as the QP's new target), so there is
 no new session and no IDR. The parity follows the datagram loss, smoothed (up at once, down
-slowly): 5% plus three times the loss, at most 40%, since losses come in bursts.
+slowly): 10% plus three times the loss, at most 40%, since losses come in bursts.
 
 `mock-headset --video-loss PERCENT` throws away video datagrams at random. At 2% against a
 150 Mbit/s setting: 85% of frames lost a datagram and were rebuilt, 6 of 3400 could not be,

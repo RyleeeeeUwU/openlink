@@ -68,7 +68,9 @@ pub fn bind_udp_v6_only(port: u16) -> io::Result<UdpSocket> {
 }
 
 /// Enlarges a socket's receive buffer, for sockets that take a video frame's burst of a few
-/// hundred datagrams at once (the default buffer drops some). Failure is only logged.
+/// hundred datagrams at once (the default buffer drops some). Failure is only logged, and so
+/// is a smaller buffer than asked for: Linux and Android silently cap it at
+/// `net.core.rmem_max`.
 pub fn set_recv_buffer(sock: &UdpSocket, bytes: i32) {
     #[cfg(unix)]
     let r = {
@@ -103,6 +105,19 @@ pub fn set_recv_buffer(sock: &UdpSocket, bytes: i32) {
     let r = 0;
     if r != 0 {
         log::warn!("cannot enlarge the UDP receive buffer: {}", io::Error::last_os_error());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let (mut got, mut len) = (0i32, std::mem::size_of::<i32>() as libc::socklen_t);
+        // SAFETY: valid socket and out pointers.
+        let r = unsafe {
+            libc::getsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, (&raw mut got).cast(), &mut len)
+        };
+        // Linux reports twice what it was given, for its own bookkeeping.
+        if r == 0 && got / 2 < bytes {
+            log::warn!("UDP receive buffer is {} KB, not the {} KB asked for", got / 2048, bytes / 1024);
+        }
     }
 }
 

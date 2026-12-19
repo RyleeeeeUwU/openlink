@@ -298,7 +298,7 @@ unsafe extern "C" fn disp_inverse_distortion(
 
 /// How far past vsync SteamVR predicts poses: the measured present-to-photon latency.
 ///
-/// Applied to the controllers only, by reporting their samples that much older (see `link`):
+/// Applied to the controllers only, by carrying their samples ahead (see `link`):
 /// `SecondsFromVsyncToPhotons` stays 0, because SteamVR's head pose bookkeeping shifts with it.
 /// The head needs no prediction from SteamVR.
 pub fn set_photon_latency(seconds: f32) {

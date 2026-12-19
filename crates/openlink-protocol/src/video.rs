@@ -10,8 +10,10 @@
 //! bytes, cut into data shards of [`PAYLOAD_LEN`] (the last one shorter). The shards are
 //! grouped into blocks of `block` data shards (the last block may have fewer), and each block
 //! of `d` gets [`parity_shards`]`(d, fec_percent)` Reed-Solomon parity shards ([`crate::fec`]).
-//! Datagrams go out block by block, each block's data then its parity; `index` numbers them
-//! across the frame. Any `d` of a block's datagrams rebuild it, so the headset only loses a
+//! `index` numbers the datagrams block by block, each block's data then its parity, but they go
+//! out interleaved ([`send_order`]): all blocks' data first, then all parity, so a burst of
+//! lost datagrams is shared between the blocks instead of using up one block's parity. The
+//! receiver takes a frame's datagrams in any order. Any `d` of a block's datagrams rebuild it, so the headset only loses a
 //! frame when a block loses more than its parity. All integers little-endian.
 //!
 //! Frames are numbered consecutively, so a gap tells the headset a frame was lost. It then
@@ -66,6 +68,23 @@ fn blocks(data_len: usize, percent: u8, block: usize) -> Vec<Block> {
     out
 }
 
+/// The order a frame's datagrams go out in, as (block, shard within it): the data of all blocks,
+/// then their parity, each block's shards spread evenly over its part (a short last block's
+/// too, which has the least parity to lose).
+fn send_order(layout: &[Block]) -> Vec<(usize, usize)> {
+    let mut order = Vec::new();
+    for parity in [false, true] {
+        let from = order.len();
+        for (i, b) in layout.iter().enumerate() {
+            let (first, count) = if parity { (b.data, b.parity) } else { (0, b.data) };
+            // Where in the part shard k belongs, as a fraction in 1/2^20.
+            order.extend((0..count).map(|k| (((2 * k + 1) << 20) / (2 * count), i, first + k)));
+        }
+        order[from..].sort_unstable();
+    }
+    order.into_iter().map(|(_, block, shard)| (block, shard)).collect()
+}
+
 /// Per-frame metadata, carried in chunk 0.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FrameInfo {
@@ -90,11 +109,12 @@ pub fn is_video(datagram: &[u8]) -> bool {
 #[derive(Default)]
 pub struct Packetizer {
     next_frame: u32,
+    /// Every block's parity shards, one block after the other (kept for their allocations).
     parity: Vec<Vec<u8>>,
 }
 
 impl Packetizer {
-    /// Calls `send` with each datagram of the frame, in order, with `fec_percent` parity
+    /// Calls `send` with each datagram of the frame, in sending order, with `fec_percent` parity
     /// (0: none). Returns the frame number.
     pub fn packetize(&mut self, info: &FrameInfo, bitstream: &[u8], fec_percent: u8, mut send: impl FnMut(&[u8])) -> u32 {
         let frame = self.next_frame;
@@ -124,18 +144,27 @@ impl Packetizer {
             dgram.extend_from_slice(payload);
             send(&dgram);
         };
-        for b in &layout {
-            let block_data = &shards[b.first_data..b.first_data + b.data];
-            for (k, payload) in block_data.iter().enumerate() {
-                emit(b.first + k, payload);
+        // Where each block's parity starts in `self.parity`. Worked out when its first parity
+        // datagram is due, so the data does not wait for it.
+        let parity_at: Vec<usize> = layout
+            .iter()
+            .scan(0, |next, b| Some(std::mem::replace(next, *next + b.parity)))
+            .collect();
+        let parity_len = layout.iter().map(|b| b.parity).sum();
+        if self.parity.len() < parity_len {
+            self.parity.resize(parity_len, Vec::new());
+        }
+        for (i, shard) in send_order(&layout) {
+            let b = &layout[i];
+            let Some(k) = shard.checked_sub(b.data) else {
+                emit(b.first + shard, shards[b.first_data + shard]);
+                continue;
+            };
+            let parity = &mut self.parity[parity_at[i]..parity_at[i] + b.parity];
+            if k == 0 {
+                fec::encode(&shards[b.first_data..b.first_data + b.data], PAYLOAD_LEN, parity);
             }
-            if b.parity > 0 {
-                self.parity.resize(b.parity, Vec::new());
-                fec::encode(block_data, PAYLOAD_LEN, &mut self.parity[..b.parity]);
-                for (k, payload) in self.parity[..b.parity].iter().enumerate() {
-                    emit(b.first + b.data + k, payload);
-                }
-            }
+            emit(b.first + shard, &parity[k]);
         }
         frame
     }
@@ -505,6 +534,31 @@ mod tests {
         assert!(f.bitstream.iter().enumerate().all(|(i, &b)| b == i as u8));
         assert_eq!(r.stats.recovered_frames, 1);
         assert!(r.stats.shards_lost >= 4, "{:?}", r.stats);
+    }
+
+    #[test]
+    fn every_datagram_goes_out_once() {
+        for (len, fec) in [(10, 0), (3000, 5), (217_000, 5), (217_000, 0), (450_000, 25)] {
+            let dg = packets_fec(&mut Packetizer::default(), true, len, fec);
+            let mut indexes: Vec<u16> = dg.iter().map(|d| u16::from_le_bytes([d[10], d[11]])).collect();
+            indexes.sort_unstable();
+            assert!(indexes.iter().enumerate().all(|(i, n)| i == *n as usize), "{len} bytes, {fec}%");
+        }
+    }
+
+    #[test]
+    fn parity_rebuilds_a_burst_anywhere() {
+        // A Quest 3 frame at 160 Mbit/s and 90 Hz, losing 12 datagrams in a row: sent block by
+        // block, 10% parity (5 for 48) rebuilt at most 5 of them.
+        let mut p = Packetizer::default();
+        let mut r = Reassembler::default();
+        assert!(packets_fec(&mut p, true, 10, 10).iter().map(|d| r.push(d)).any(|x| x.is_ok()));
+        let count = packets_fec(&mut Packetizer::default(), false, 217_000, 10).len();
+        for start in 0..=count - 12 {
+            let dg = packets_fec(&mut p, false, 217_000, 10);
+            let kept = dg[..start].iter().chain(&dg[start + 12..]);
+            assert_eq!(kept.map(|d| r.push(d)).filter(Result::is_ok).count(), 1, "burst at {start} of {count}");
+        }
     }
 
     #[test]

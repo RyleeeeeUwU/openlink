@@ -108,6 +108,22 @@ impl Drop for VideoService {
 /// Rate frames are sent at: well above the stream's average (so a frame still leaves in a
 /// couple of milliseconds) but below what Wi-Fi absorbs in one burst.
 const PACING_BPS: f64 = 1.2e9;
+/// The same over a USB cable. Its network stage took 16-18 us per KB on a Quest 3, so it drains
+/// at 450-490 Mbit/s: sent faster, most of a frame only waits in a buffer on the way, and
+/// frames over 200 KB overflowed one every 10 seconds or so.
+const USB_PACING_BPS: f64 = 450e6;
+/// Never slower than this many times the stream's bitrate, so a frame is out well before the
+/// next one at any setting.
+const MIN_PACING_RATIO: f64 = 2.5;
+
+/// The rate to send a frame at to `addr`. Both kinds of USB link are relayed from loopback.
+fn pacing_bps(addr: std::net::SocketAddr, stream_bps: u64) -> f64 {
+    if addr.ip().is_loopback() {
+        (MIN_PACING_RATIO * stream_bps as f64).clamp(USB_PACING_BPS, PACING_BPS)
+    } else {
+        PACING_BPS
+    }
+}
 
 /// Sends frames to the headset from its own thread, paced: Wi-Fi access points drop from a
 /// few hundred back-to-back datagrams once their queue fills. Ends when the sender is dropped.
@@ -122,8 +138,10 @@ fn spawn_sender(sink: Option<Arc<HeadsetLink>>) -> std::sync::mpsc::SyncSender<(
                 sink.note_sent(info.present_ns, proto::time::monotonic_ns());
                 let start = Instant::now();
                 let mut sent = 0usize;
-                let number = packetizer.packetize(&info, &bitstream, sink.fec_percent(), |d| {
-                    let due = Duration::from_secs_f64(sent as f64 * 8.0 / PACING_BPS);
+                let fec = if info.idr { sink.idr_fec_percent() } else { sink.fec_percent() };
+                let pacing = pacing_bps(addr, sink.video_bitrate_bps());
+                let number = packetizer.packetize(&info, &bitstream, fec, |d| {
+                    let due = Duration::from_secs_f64(sent as f64 * 8.0 / pacing);
                     while start.elapsed() < due {
                         std::hint::spin_loop();
                     }
@@ -1171,6 +1189,10 @@ pub fn selftest(args: &[String]) -> Result<()> {
     let mut encode_time = Duration::ZERO;
     let result = (|| -> Result<()> {
         for i in 0..frames {
+            // As after a lost frame, so the output shows how large a replacement IDR is.
+            if i > 0 && i % 100 == 0 {
+                enc.request_idr();
+            }
             fill_pattern(&mut pattern, cw, ch, width as usize / 2, i);
             if let Some(f) = &mut source_out {
                 f.write_all(&pattern).map_err(|e| e.to_string())?;

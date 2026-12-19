@@ -16,13 +16,18 @@
 //! 3. The driver hands SteamVR the *measured* state with `poseTimeOffset = sample - now`
 //!    (negative: "this pose is N ms old") and SteamVR's own predictor carries it to the exact
 //!    photon time it needs, exactly as it does for Index controllers.
+//! 4. SteamVR predicts to its vsync; the driver carries controllers most of the way from there
+//!    to the photons itself, following the swing's acceleration ([`SwingPredictor`]).
 //!
 //! The head pose works the same way. Any residual head error is removed on the headset by
 //! reprojecting each frame from the pose it was rendered with to the actual display pose.
 
 use glam::{DQuat, DVec3, EulerRot};
 pub use openlink_protocol::ControllerModel;
+pub use swing::{SwingPredictor, PHOTON_SHARE};
 use openlink_protocol::{Hand, Motion, MotionFlags};
+
+mod swing;
 
 /// A rigid transform.
 #[derive(Debug, Clone, Copy, PartialEq)]

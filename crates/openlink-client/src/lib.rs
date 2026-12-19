@@ -101,7 +101,7 @@ impl Client {
         .unwrap();
         let sock = openlink_protocol::net::bind_udp(bind)?;
         sock.connect(server)?;
-        set_recv_buffer(&sock, 4 << 20);
+        openlink_protocol::net::set_recv_buffer(&sock, 4 << 20);
         let state = Arc::new(Mutex::new(ClientState::default()));
         let (tx, haptics) = mpsc::channel();
         let (video_tx, video) = mpsc::sync_channel(VIDEO_QUEUE);
@@ -342,29 +342,6 @@ fn on_video(
     }
     // Published on every datagram: drops while waiting for an IDR must be visible too.
     state.lock().unwrap().video = reassembler.stats;
-}
-
-/// A frame arrives as a burst of a few hundred datagrams; the default buffer drops some.
-fn set_recv_buffer(sock: &UdpSocket, bytes: i32) {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: valid socket and option value.
-        let r = unsafe {
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                (&raw const bytes).cast(),
-                std::mem::size_of::<i32>() as libc::socklen_t,
-            )
-        };
-        if r != 0 {
-            log::warn!("cannot enlarge the UDP receive buffer: {}", std::io::Error::last_os_error());
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (sock, bytes);
 }
 
 /// Finds a server on the LAN: broadcasts `Hello` until one answers with `Welcome`, for up to

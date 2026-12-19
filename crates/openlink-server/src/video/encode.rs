@@ -183,6 +183,11 @@ struct SoftRateControl {
     max_qp: f64,
 }
 
+/// QP added for IDRs: at the P frames' QP they were about 1.7 times as large, the likeliest
+/// frames to overflow a buffer on the way to the headset, when one is sent to end a freeze.
+/// The P frames after it bring the quality back.
+const IDR_QP_OFFSET: i32 = 3;
+
 impl SoftRateControl {
     fn new(bitrate_bps: u64, fps: f32, vbv_ms: u32, min_qp: i32, max_qp: i32) -> Self {
         let target = bitrate_bps as f64 / 8.0 / fps.max(1.0) as f64;
@@ -200,8 +205,9 @@ impl SoftRateControl {
         }
     }
 
-    fn qp(&self) -> i32 {
-        self.qp.round() as i32
+    fn qp(&self, idr: bool) -> i32 {
+        let offset = if idr { IDR_QP_OFFSET } else { 0 };
+        (self.qp.round() as i32 + offset).min(self.max_qp as i32)
     }
 
     /// A new target bitrate (adaptive bitrate): the QP follows within a few frames.
@@ -1090,7 +1096,7 @@ impl Encoder {
         slice.MaxNumMergeCand = 5;
         let mut nalu = vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default().std_slice_segment_header(&slice);
         if self.rc_mode == vk::VideoEncodeRateControlModeFlagsKHR::DISABLED {
-            nalu.constant_qp = self.soft_rc.as_ref().map_or(self.constant_qp, SoftRateControl::qp);
+            nalu.constant_qp = self.soft_rc.as_ref().map_or(self.constant_qp, |rc| rc.qp(idr));
         }
         let nalus = [nalu];
         let h265_pic = vk::VideoEncodeH265PictureInfoKHR::default()
@@ -1123,7 +1129,7 @@ impl Encoder {
         // `rc` is the rate control state in effect (what `begin` must state), `rc_next` this
         // frame's; a change is applied with a control command inside the coding scope.
         let qp_limits = self.soft_rc.as_ref().filter(|_| self.rc_mode != vk::VideoEncodeRateControlModeFlagsKHR::DISABLED);
-        let next_h265 = qp_limits.map_or(self.rc_layer_h265, |rc| qp_limit_layer(Some(rc.qp())));
+        let next_h265 = qp_limits.map_or(self.rc_layer_h265, |rc| qp_limit_layer(Some(rc.qp(idr))));
         let (mut layer, mut layer_next) = (self.rc_layer, self.rc_layer);
         // A new bitrate (adaptive bitrate) goes in with this frame's rate control command.
         // Without the implementation's rate control (`DISABLED`, `DEFAULT`) only
@@ -1495,5 +1501,21 @@ fn encoded_headers(ctx: &Context, params: vk::VideoSessionParametersKHR) -> Resu
         )?;
         out.truncate(size);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idrs_are_coarser_within_the_limits() {
+        let mut rc = SoftRateControl::new(160_000_000, 90.0, 17, 0, 51);
+        assert_eq!(rc.qp(true), rc.qp(false) + IDR_QP_OFFSET);
+        // Frames far over the target push the QP to its maximum; an IDR may not exceed it.
+        for _ in 0..50 {
+            rc.update(4_000_000, false);
+        }
+        assert_eq!((rc.qp(false), rc.qp(true)), (51, 51));
     }
 }
