@@ -61,7 +61,7 @@ snaps back. That is the floppy-saber feel.
    to `TrackedDevicePoseUpdated` from the link thread the moment they arrive, not on the next
    `RunFrame`.
    SteamVR predicts to its vsync. From there to the photons (27-32 ms on a Quest 3 at 90 Hz over
-   USB) the driver carries the controllers itself, over 25% of the measured latency
+   USB) the driver carries the controllers itself, over 40% of the measured latency
    (`openlink-tracking`'s `SwingPredictor`). It moves the controller as a rigid body: a wrist
    flick turns it by 75 degrees or more within the prediction, and SteamVR's straight line
    takes the position off that arc. Following position and rotation each with its own
@@ -70,7 +70,10 @@ snaps back. That is the floppy-saber feel.
    SteamVR gets the chord of its part of the arc as the velocity.
    The share is kept low because prediction only learns of a swing's end once the hand brakes:
    at 70% it felt responsive on a headset but flew past the end of even small swings, too sloppy
-   for Beat Saber. 25%, with braking believed in full, costs about 8 ms of lag in simulation.
+   for Beat Saber. With braking believed in full, 25% kept the pivot still but barely
+   overshot, and swung smaller than Oculus Link at the same refresh rate. 40%, with three
+   quarters of a speeding-up hand's acceleration believed, is about 5 ms closer to the hand
+   mid-swing in simulation (at 34 ms to the photons) and overshoots only slightly more.
 4. **Stale data holds still.** If a sample is more than 100 ms old (a Wi-Fi stall), velocities
    are zeroed so SteamVR holds the pose instead of extrapolating it across the room.
 5. **Head error is fixed on the headset.** Each frame carries the pose SteamVR rendered it with.

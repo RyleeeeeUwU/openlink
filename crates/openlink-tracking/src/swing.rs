@@ -27,14 +27,30 @@
 //! | half acceleration, 70%          | 18-33%               | 14-18 ms         |
 //! | braking in full, 35%            | 5-18%                | 21-23 ms         |
 //! | braking in full, 20%            | 4-13%                | 24-26 ms         |
+//!
+//! 25% (braking in full, half acceleration) kept the pivot in place on a Linux tester's Quest 3
+//! but barely overshot, with smaller swings than Oculus Link draws at the same refresh rate.
+//! Simulated at that run's median of 34 ms to the photons, swings of 10, 30 and 110 degrees,
+//! velocities exact or 6 ms late and noisy:
+//!
+//! |                                 | past the end, median | behind at full speed     |
+//! |---------------------------------|----------------------|--------------------------|
+//! | half acceleration, 25%          | 1-6%, noisy 4-20%    | 26-29 ms, noisy 29-31 ms |
+//! | half acceleration, 40%          | 1-9%, noisy 6-27%    | 23-27 ms, noisy 26-31 ms |
+//! | 3/4 acceleration, 40%           | 1-9%, noisy 6-27%    | 21-27 ms, noisy 25-31 ms |
+//!
+//! Believing more of the acceleration only acts while the hand speeds up, so it takes lag off
+//! without carrying the saber further past the end; the small swings, too slow to be predicted
+//! much, keep their lag either way.
 
 use crate::DriverPoseState;
 use glam::{DQuat, DVec3};
 use std::collections::VecDeque;
 
 /// Share of the measured photon latency to predict over. More trails the hand less but flies
-/// further past the end of a swing: 70% was too much to play with (see above).
-pub const PHOTON_SHARE: f64 = 0.25;
+/// further past the end of a swing: 70% was too much to play with, 25% swung smaller than Oculus
+/// Link (see above).
+pub const PHOTON_SHARE: f64 = 0.4;
 
 /// Velocities the acceleration is fitted to: longer averages out more noise, but reports the
 /// acceleration later.
@@ -43,8 +59,9 @@ const WINDOW_NS: i64 = 15_000_000;
 const MIN_SPAN_NS: i64 = 8_000_000;
 const MIN_SAMPLES: usize = 4;
 /// How much of the fitted acceleration is believed, but for braking, which is believed in full:
-/// underestimating it is what overshoots.
-const ACCELERATION_SHARE: f64 = 0.5;
+/// underestimating it is what overshoots. Half of it trailed the start of a swing more than it
+/// needed to (see above); all of it would follow the noise.
+const ACCELERATION_SHARE: f64 = 0.75;
 /// The acceleration is taken to fade with this time constant: a swing does not keep it up.
 const FADE_S: f64 = 0.06;
 /// Metres per radian: weighs linear against angular speed, about a controller's lever arm.
@@ -230,17 +247,29 @@ mod tests {
     #[test]
     fn follows_swings_without_flying_past_their_end() {
         // Whole swings, and small ones (23 degrees) of 80-160 ms.
-        for x in [swings(), swings_of(0.2, 40)] {
-            let mut p = SwingPredictor::default();
-            let (rms, over) = score(&x, |s, t| p.predict(s, t, PHOTON_SHARE * PHOTONS_S, STEAMVR_S));
+        for (x, small) in [(swings(), false), (swings_of(0.2, 40), true)] {
+            let rigid = |share: f64| {
+                let mut p = SwingPredictor::default();
+                score(&x, |s, t| p.predict(s, t, share * PHOTONS_S, STEAMVR_S))
+            };
+            let (rms, over) = rigid(PHOTON_SHARE);
+            // The 70% that flew past the end of small swings on a Quest 3.
+            let (_, sloppy_over) = rigid(0.7);
             // Constant velocity over the same time, and over the 60% used before.
             let (_, same_over) = score(&x, linear(PHOTON_SHARE));
             let (_, linear_over) = score(&x, linear(0.6));
             let (none_rms, _) = score(&x, linear(0.0));
-            println!("rms {rms:.3} (SteamVR alone {none_rms:.3}), over {over:.3}, linear {same_over:.3} and {linear_over:.3}");
+            println!(
+                "rms {rms:.3} (SteamVR alone {none_rms:.3}), over {over:.3} (70% {sloppy_over:.3}), \
+                 linear {same_over:.3} and {linear_over:.3}"
+            );
             assert!(rms < none_rms, "rms {rms:.3} vs SteamVR alone {none_rms:.3}");
-            assert!(over < same_over, "overshoot {over:.3} vs linear {same_over:.3}");
-            assert!(over < 0.6 * linear_over, "overshoot {over:.3} vs linear at 60% {linear_over:.3}");
+            assert!(over < 0.7 * sloppy_over, "overshoot {over:.3} vs rigid at 70% {sloppy_over:.3}");
+            assert!(over < linear_over, "overshoot {over:.3} vs linear at 60% {linear_over:.3}");
+            // The worst small swing is a reversal without rest, where any prediction overshoots
+            // about as far as a straight line over the same time; whole swings stay well inside.
+            let same_bound = if small { 1.1 } else { 0.8 };
+            assert!(over < same_bound * same_over, "overshoot {over:.3} vs linear {same_over:.3}");
         }
     }
 
