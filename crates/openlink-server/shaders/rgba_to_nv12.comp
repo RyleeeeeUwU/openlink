@@ -15,6 +15,13 @@ layout(set = 0, binding = 3, rg8) uniform writeonly image2D cbcr_plane;
 layout(set = 0, binding = 4) uniform sampler2D overlay_left;
 layout(set = 0, binding = 5) uniform sampler2D overlay_right;
 
+#ifdef SMOOTH
+// Motion smoothing: how far what is seen at each place has moved since the game's frame, in
+// fractions of the eye (motion_project.comp; layer = eye). Built as a variant of its own, so
+// frames from the game pay nothing for it.
+layout(set = 0, binding = 6) uniform sampler2DArray shift;
+#endif
+
 layout(push_constant) uniform Push {
     // uMin, vMin, uMax, vMax of each eye's image within its texture.
     vec4 bounds[2];
@@ -110,7 +117,12 @@ vec3 sample_frame(ivec2 p) {
         px = width * pc.fov_coded / (vec2(pc.eye_size) * pc.fov_full);
     }
     vec4 b = pc.bounds[eye];
-    vec2 uv = mix(b.xy, b.zw, local);
+    vec2 from = local;
+#ifdef SMOOTH
+    // Only the game's picture is moved: SteamVR's own layer, below, is current.
+    from = clamp(local - textureLod(shift, vec3(local, eye), 0.0).xy, vec2(0.0), vec2(1.0));
+#endif
+    vec2 uv = mix(b.xy, b.zw, from);
     vec3 c = eye == 0 ? resample(left_eye, uv, (b.zw - b.xy) * px) : resample(right_eye, uv, (b.zw - b.xy) * px);
     vec4 ob = pc.overlay_bounds[eye];
     if (any(notEqual(ob, vec4(0.0)))) {

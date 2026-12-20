@@ -66,6 +66,14 @@ fn main() {
         }
         return;
     }
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(i) = args.iter().position(|a| a == "--smooth-selftest") {
+        if let Err(e) = video::smooth_selftest(&args[i + 1..]) {
+            log::error!("smooth selftest: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--hotspot-selftest") {
         if let Err(e) = hotspot::selftest(&args[i + 1..]) {
             log::error!("hotspot selftest: {e}");

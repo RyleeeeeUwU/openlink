@@ -10,12 +10,24 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    for name in ["rgba_to_nv12.comp"] {
+    // Source, extra arguments, output (before `.spv`).
+    let shaders: [(&str, &[&str], &str); 7] = [
+        ("rgba_to_nv12.comp", &[], "rgba_to_nv12.comp"),
+        ("rgba_to_nv12.comp", &["-DSMOOTH"], "rgba_to_nv12_smooth.comp"),
+        ("motion_luma.comp", &[], "motion_luma.comp"),
+        ("motion_down.comp", &[], "motion_down.comp"),
+        ("motion_search.comp", &[], "motion_search.comp"),
+        ("motion_filter.comp", &[], "motion_filter.comp"),
+        ("motion_project.comp", &[], "motion_project.comp"),
+    ];
+    for (name, args, output) in shaders {
         let src = format!("shaders/{name}");
         println!("cargo:rerun-if-changed={src}");
-        let dst = out.join(format!("{name}.spv"));
+        let dst = out.join(format!("{output}.spv"));
         let status = Command::new(glslc())
-            .args(["-O", "--target-env=vulkan1.3", &src, "-o"])
+            .args(["-O", "--target-env=vulkan1.3"])
+            .args(args)
+            .args([&src, "-o"])
             .arg(&dst)
             .status()
             .unwrap_or_else(|e| panic!("cannot run glslc ({e}); install shaderc or the Vulkan SDK"));

@@ -376,6 +376,11 @@ impl Context {
         }
     }
 
+    /// A compute pipeline from SPIR-V (`main`).
+    pub fn compute_pipeline(&self, spirv: &[u8], layout: vk::PipelineLayout) -> Result<vk::Pipeline> {
+        compute_pipeline(&self.device, spirv, layout)
+    }
+
     pub fn command_pool(&self, family: u32) -> Result<vk::CommandPool> {
         let info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(family)
@@ -553,6 +558,29 @@ impl Drop for Undo<'_> {
         while let Some(step) = self.steps.pop() {
             step(self.ctx);
         }
+    }
+}
+
+/// [`Context::compute_pipeline`] for another thread, which cannot have the context.
+pub fn compute_pipeline(d: &ash::Device, spirv: &[u8], layout: vk::PipelineLayout) -> Result<vk::Pipeline> {
+    let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv)).map_err(|e| e.to_string())?;
+    // SAFETY: valid create infos; the pipeline keeps what it needs of the module.
+    unsafe {
+        let module = check(
+            d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None),
+            "vkCreateShaderModule",
+        )?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        let created = d.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],
+            None,
+        );
+        d.destroy_shader_module(module, None);
+        created.map(|p| p[0]).map_err(|(_, e)| format!("vkCreateComputePipelines: {e:?}"))
     }
 }
 

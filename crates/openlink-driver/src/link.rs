@@ -186,6 +186,8 @@ fn handle(
             let h = host();
             let now = monotonic_ns();
             let model = *s.controller_model.lock().unwrap();
+            // About how far SteamVR extrapolates by itself: to one of the next two vsyncs.
+            let steamvr_s = 1.5 / f64::from(s.display.lock().unwrap().refresh_rate.clamp(30.0, 240.0));
 
             let hmd_id = s.hmd_id.load(Ordering::Acquire);
             // An invalid head sample carries no pose (identity, at the floor): SteamVR has been
@@ -225,12 +227,10 @@ fn handle(
                         );
                         presence.seen(&st, &c.input, Instant::now());
                         // SteamVR predicts to vsync only (SecondsFromVsyncToPhotons is 0): carry the
-                        // sample towards the photons here. Calling it older instead, so that
-                        // SteamVR did this part too, extrapolated with constant velocity: swings
-                        // decelerate, so they overshot or, over less of the latency, lagged.
+                        // sample towards the photons here, along its arc (see `SwingPredictor`).
                         let horizon_s =
                             PHOTON_SHARE * s.photon_latency_us.load(Ordering::Acquire) as f64 * 1e-6;
-                        let predicted = swing.predict(&st, sample.sample_time_ns, horizon_s);
+                        let predicted = swing.predict(&st, sample.sample_time_ns, horizon_s, steamvr_s);
                         h.pose_updated(id, &to_ovr_pose(&predicted));
                         if let Some(handles) = &handles {
                             devices::update_inputs(handles, &c.input, st.time_offset_s);

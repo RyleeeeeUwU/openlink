@@ -18,6 +18,8 @@ pub mod host;
 pub mod link;
 pub mod ovr;
 pub mod presence;
+#[cfg(any(target_os = "linux", windows))]
+mod smoothing;
 pub mod state;
 #[cfg(any(target_os = "linux", windows))]
 mod stats;

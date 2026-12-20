@@ -109,7 +109,11 @@ unsafe extern "C" fn hmd_activate(_this: *mut c_void, id: u32) -> EVRInitError {
         let d = s.display.lock().unwrap().clone();
         // Named as Meta's own driver (Link) names a Quest, so games that check for an Oculus
         // headset find one. SteamVR has no Quest headset render model; Link uses none either.
-        h.set_string(c, prop::TrackingSystemName_String, "oculus");
+        // Except for the capital: SteamVR's settings show motion smoothing as not supported for
+        // a direct mode headset whose tracking system is exactly "oculus" (Link does its own).
+        // Nothing else in SteamVR 2.19.7 depends on that spelling by default (its OpenXR
+        // runtime's "metaUnityPluginCompatibility" does, if set to 1).
+        h.set_string(c, prop::TrackingSystemName_String, "Oculus");
         h.set_string(c, prop::ModelNumber_String, hmd_model_number(&d.model));
         h.set_string(c, prop::ManufacturerName_String, "Oculus");
         h.set_string(c, prop::SerialNumber_String, HMD_SERIAL);

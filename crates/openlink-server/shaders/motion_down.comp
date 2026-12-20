@@ -1,0 +1,23 @@
+#version 450
+// Motion smoothing, step 2: the next smaller level of the luma pyramid (2x2 box).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 2) uniform sampler2DArray source;
+layout(set = 0, binding = 5, r8) uniform writeonly image2DArray luma;
+
+layout(push_constant) uniform Push {
+    // Level to read.
+    int level;
+} pc;
+
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    ivec2 size = imageSize(luma).xy;
+    if (any(greaterThanEqual(p.xy, size))) {
+        return;
+    }
+    // Between four texels of the larger level: bilinear filtering averages them.
+    vec2 uv = (vec2(p.xy) + 0.5) / vec2(size);
+    imageStore(luma, p, textureLod(source, vec3(uv, p.z), float(pc.level)));
+}

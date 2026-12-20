@@ -18,6 +18,9 @@
 //! Each frame goes to the headset as [`openlink_protocol::video`] datagrams, with the HMD pose
 //! SteamVR rendered it with. New headsets and reported losses get an IDR.
 //!
+//! With SteamVR's motion smoothing on, frames the game missed are synthesized from its last two
+//! on the way ([`motion`]).
+//!
 //! One frame is in flight at a time. If frames queue up while one is encoded, only the newest
 //! is processed and the older ones are released straight away.
 
@@ -26,6 +29,7 @@ mod convert;
 mod d3d;
 mod encode;
 mod import;
+mod motion;
 mod qp_map;
 mod vk;
 
@@ -163,6 +167,8 @@ struct Frame {
     overlay: Option<[vipc::EyeLayer; 2]>,
     hmd_pose: [[f32; 4]; 3],
     present_ns: i64,
+    /// Motion smoothing is on: which of the game's frames this is.
+    smooth_content: Option<u64>,
 }
 
 /// What to encode: per-eye picture size (after foveation) and frame rate.
@@ -269,6 +275,9 @@ struct Pipeline {
     /// What was asked for, before fitting it to the encoder.
     requested: Target,
     converter: convert::Converter,
+    /// Motion smoothing (created when SteamVR first asks for it).
+    motion: Option<motion::Motion>,
+    motion_failed: bool,
     encoder: encode::Encoder,
     pool: avk::CommandPool,
     cmd: avk::CommandBuffer,
@@ -291,6 +300,8 @@ struct Pipeline {
 struct FrameMeta {
     present_ns: i64,
     hmd_pose: [[f32; 4]; 3],
+    /// Made by motion smoothing.
+    synthesized: bool,
     t0: Instant,
     /// SteamVR's frame finished (Windows; `t0` elsewhere): `t0` to here is waiting for it.
     ready: Instant,
@@ -447,6 +458,8 @@ impl Pipeline {
         Ok(Self {
             requested,
             converter,
+            motion: None,
+            motion_failed: false,
             encoder,
             cmd,
             pool,
@@ -473,21 +486,60 @@ impl Pipeline {
             self.fence_sems.iter().for_each(|&s| d.destroy_semaphore(s, None));
             d.destroy_command_pool(self.pool, None);
         }
+        if let Some(m) = self.motion {
+            m.destroy(ctx);
+        }
         self.converter.destroy(ctx);
         self.encoder.destroy(ctx);
+    }
+
+    /// Motion smoothing for this stream, created on first use. `None` while its shaders compile
+    /// or if it cannot be had: the game's frames then repeat, as without the setting.
+    fn motion_for(&mut self, ctx: &Context) -> Option<&mut motion::Motion> {
+        if self.motion_failed {
+            return None;
+        }
+        if self.motion.is_none() {
+            let (w, h) = self.requested.foveation.map_or((self.requested.eye_width, self.requested.eye_height), |f| (f.full[0], f.full[1]));
+            match motion::Motion::new(ctx, w, h) {
+                Ok(m) => {
+                    self.converter.bind_shift(ctx, m.shift_view());
+                    self.motion = Some(m);
+                }
+                Err(e) => {
+                    log::error!("video: no motion smoothing: {e}");
+                    self.motion_failed = true;
+                }
+            }
+        }
+        match self.motion.as_mut()?.ready(false) {
+            Ok(true) => self.motion.as_mut(),
+            Ok(false) => None,
+            Err(e) => {
+                log::error!("video: no motion smoothing: {e}");
+                self.motion_failed = true;
+                None
+            }
+        }
     }
 
     /// Converts the frame on the compute queue and waits for it, so the textures can be
     /// released before encoding.
     /// `overlay`: SteamVR's own layer to draw over an application's, with its bounds.
+    ///
+    /// Returns when SteamVR's frame was ready and, if the picture was synthesized (motion
+    /// smoothing), its pose.
     fn convert(
         &mut self,
         ctx: &Context,
-        frame_id: u64,
+        frame: &Frame,
         eyes: [&Imported; 2],
-        bounds: [[f32; 4]; 2],
         overlay: Option<([&Imported; 2], [[f32; 4]; 2])>,
-    ) -> Result<Instant> {
+    ) -> Result<(Instant, Option<[[f32; 4]; 3]>)> {
+        let frame_id = frame.id;
+        let bounds = frame.eyes.map(|e| e.bounds);
+        let smooth = frame.smooth_content.filter(|_| self.motion_for(ctx).is_some());
+        let mut synthesized = None;
         let d = &ctx.device;
         // When SteamVR's frame was finished: Windows waits for it here, on the CPU, so the
         // statistics can tell a late frame (the game still rendering) from a slow convert.
@@ -581,7 +633,14 @@ impl Pipeline {
                 "vkBeginCommandBuffer",
             )?;
             d.cmd_pipeline_barrier2(self.cmd, &avk::DependencyInfo::default().image_memory_barriers(&acquire));
-            self.converter.record(ctx, self.cmd, bounds, overlay.map(|(_, b)| b), self.encoder.src);
+            if let (Some(content), Some(m)) = (smooth, &mut self.motion) {
+                if !m.holds(content) {
+                    m.record_frame(ctx, self.cmd, eyes.map(|e| e.view), bounds, content, frame.present_ns, frame.hmd_pose);
+                } else if let Some(fov) = &self.requested.fov {
+                    synthesized = m.record_shift(ctx, self.cmd, fov, frame.present_ns);
+                }
+            }
+            self.converter.record(ctx, self.cmd, bounds, overlay.map(|(_, b)| b), synthesized.is_some(), self.encoder.src);
             d.cmd_pipeline_barrier2(self.cmd, &avk::DependencyInfo::default().image_memory_barriers(&release));
             check(d.end_command_buffer(self.cmd), "vkEndCommandBuffer")?;
             let stages = vec![avk::PipelineStageFlags::COMPUTE_SHADER; waits.len()];
@@ -597,7 +656,7 @@ impl Pipeline {
             check(d.queue_submit(ctx.compute_queue, &[submit], self.fence), "vkQueueSubmit (convert)")?;
             ctx.wait_fence(self.fence, "convert")?;
         }
-        Ok(ready)
+        Ok((ready, synthesized))
     }
 
     /// Linux: makes `waits` wait for the compositor's rendering into the textures (implicit
@@ -636,6 +695,8 @@ struct Stats {
     since: Option<Instant>,
     frames: u32,
     skipped: u32,
+    /// Frames made by motion smoothing.
+    synthesized: u32,
     bytes: u64,
     max_bytes: usize,
     idrs: u32,
@@ -660,6 +721,7 @@ impl Stats {
         self.bytes += bytes as u64;
         self.max_bytes = self.max_bytes.max(bytes);
         self.idrs += idr as u32;
+        self.synthesized += meta.synthesized as u32;
         self.convert += convert;
         self.max_convert = self.max_convert.max(convert);
         self.encode += encode;
@@ -693,6 +755,7 @@ impl Stats {
             encode_ms: (ms(self.encode) as f64 / n) as f32,
             encode_max_ms: ms(self.max_encode),
             skipped: self.skipped,
+            synthesized_fps: (self.synthesized as f64 / secs) as f32,
             send_errors: self.send_errors,
         }
     }
@@ -800,8 +863,8 @@ impl<'a> Connection<'a> {
                         self.sync_fence = Some(handle);
                         self.open_sync_fence();
                     }
-                    Ok(DriverVideoMsg::Frame { frame_id, eyes, overlay, hmd_pose, present_ns }) => {
-                        if let Some(old) = newest.replace(Frame { id: frame_id, eyes, overlay, hmd_pose, present_ns }) {
+                    Ok(DriverVideoMsg::Frame { frame_id, eyes, overlay, hmd_pose, present_ns, smooth_content }) => {
+                        if let Some(old) = newest.replace(Frame { id: frame_id, eyes, overlay, hmd_pose, present_ns, smooth_content }) {
                             self.stats.skipped += 1;
                             self.window_stats.skipped += 1;
                             release(old.id);
@@ -966,19 +1029,20 @@ impl<'a> Connection<'a> {
             let (l, r) = (self.imports.get(&o[0].texture)?, self.imports.get(&o[1].texture)?);
             Some(([l, r], [o[0].bounds, o[1].bounds]))
         });
-        let converted = p.convert(ctx, frame.id, [left, right], [frame.eyes[0].bounds, frame.eyes[1].bounds], overlay);
+        let converted = p.convert(ctx, frame, [left, right], overlay);
         release(frame.id);
-        let ready = converted?;
+        let (ready, synthesized) = converted?;
+        let hmd_pose = synthesized.unwrap_or(frame.hmd_pose);
         let t1 = Instant::now();
         let sink = self.shared.sink.as_deref();
         if sink.is_some_and(HeadsetLink::take_idr_request) {
             p.encoder.request_idr();
         }
-        let meta = FrameMeta { present_ns: frame.present_ns, hmd_pose: frame.hmd_pose, t0, ready, t1 };
+        let meta = FrameMeta { present_ns: frame.present_ns, hmd_pose, synthesized: synthesized.is_some(), t0, ready, t1 };
         let info = |idr: bool| {
             sink.is_some_and(|s| s.headset().is_some()).then(|| video::FrameInfo {
                 idr,
-                render_pose: proto::Pose::from_matrix34(&frame.hmd_pose),
+                render_pose: proto::Pose::from_matrix34(&hmd_pose),
                 present_ns: frame.present_ns,
                 foveation: p.requested.foveation,
             })
@@ -1071,7 +1135,7 @@ impl<'a> Connection<'a> {
                 log::info!("video: compositor write fences: {sig} already signalled, {pend} pending, {none} unavailable");
             }
             log::info!(
-                "video: {:.1} fps, {:.1} Mbit/s, {:.0} KB/frame, waiting for SteamVR {:.2} ms (worst {:.2}), convert {:.2} ms (worst {:.2}), encode {:.2} ms, {} skipped, {} send errors",
+                "video: {:.1} fps, {:.1} Mbit/s, {:.0} KB/frame, waiting for SteamVR {:.2} ms (worst {:.2}), convert {:.2} ms (worst {:.2}), encode {:.2} ms, {} synthesized, {} skipped, {} send errors",
                 s.frames as f64 / elapsed.as_secs_f64(),
                 s.bytes as f64 * 8.0 / elapsed.as_secs_f64() / 1e6,
                 s.bytes as f64 / n as f64 / 1e3,
@@ -1080,6 +1144,7 @@ impl<'a> Connection<'a> {
                 s.convert.as_secs_f64() * 1e3 / n as f64,
                 s.max_convert.as_secs_f64() * 1e3,
                 s.encode.as_secs_f64() * 1e3 / n as f64,
+                s.synthesized,
                 s.skipped,
                 s.send_errors
             );
@@ -1387,7 +1452,7 @@ pub fn convert_selftest(args: &[String]) -> Result<()> {
             avk::AccessFlags2::SHADER_SAMPLED_READ,
         )];
         d.cmd_pipeline_barrier2(cmd, &avk::DependencyInfo::default().image_memory_barriers(&to_read));
-        converter.record(&ctx, cmd, [[0.0, 0.0, 1.0, 1.0]; 2], None, nv12);
+        converter.record(&ctx, cmd, [[0.0, 0.0, 1.0, 1.0]; 2], None, false, nv12);
         converter.record_luma_readback(&ctx, cmd, down);
         check(d.end_command_buffer(cmd), "vkEndCommandBuffer")?;
         let cmds = [cmd];
@@ -1409,7 +1474,7 @@ pub fn convert_selftest(args: &[String]) -> Result<()> {
         for _ in 0..RUNS {
             check(d.reset_command_buffer(cmd, avk::CommandBufferResetFlags::empty()), "vkResetCommandBuffer")?;
             check(d.begin_command_buffer(cmd, &avk::CommandBufferBeginInfo::default()), "vkBeginCommandBuffer")?;
-            converter.record(&ctx, cmd, [[0.0, 0.0, 1.0, 1.0]; 2], None, nv12);
+            converter.record(&ctx, cmd, [[0.0, 0.0, 1.0, 1.0]; 2], None, false, nv12);
             check(d.end_command_buffer(cmd), "vkEndCommandBuffer")?;
             check(d.queue_submit(ctx.compute_queue, &[avk::SubmitInfo::default().command_buffers(&cmds)], fence), "vkQueueSubmit")?;
             ctx.wait_fence(fence, "convert selftest")?;
@@ -1428,6 +1493,159 @@ pub fn convert_selftest(args: &[String]) -> Result<()> {
             d.free_memory(m, None);
         }
     }
+    converter.destroy(&ctx);
+    Ok(())
+}
+
+/// `openlink --smooth-selftest PREVIOUS.rgba CURRENT.rgba SRC_WxH EYE_WxH OUT.gray [AHEAD]`:
+/// motion smoothing alone, with the head still. Synthesizes the frame `AHEAD` (default 0.5) of
+/// the interval past two eye-sized pictures and writes the left eye's luma like
+/// `--convert-selftest`, to compare with what the game would have rendered.
+pub fn smooth_selftest(args: &[String]) -> Result<()> {
+    let usage = "usage: --smooth-selftest PREVIOUS.rgba CURRENT.rgba SRC_WxH EYE_WxH OUT.gray [AHEAD]";
+    let size = |s: Option<&String>| -> Result<(u32, u32)> {
+        let (w, h) = s.ok_or(usage)?.split_once('x').ok_or(usage)?;
+        Ok((w.parse().map_err(|_| usage)?, h.parse().map_err(|_| usage)?))
+    };
+    let (sw, sh) = size(args.get(2))?;
+    let (ew, eh) = size(args.get(3))?;
+    let out_path = args.get(4).ok_or(usage)?;
+    let ahead: f64 = args.get(5).map_or(Ok(0.5), |a| a.parse()).map_err(|_| usage)?;
+    let mut sources = Vec::new();
+    for path in &args[..2] {
+        let source = std::fs::read(path).map_err(|e| e.to_string())?;
+        if source.len() != (sw * sh * 4) as usize {
+            return Err(format!("{path}: {} bytes is not {sw}x{sh} RGBA", source.len()));
+        }
+        sources.push(source);
+    }
+    let ctx = Context::new(selftest_gpu()?)?;
+    let d = &ctx.device;
+    let (cw, ch) = (2 * ew, eh + eh % 2);
+    let mut converter = convert::Converter::new(&ctx, cw, ch, ew, eh, None)?;
+    let mut motion = motion::Motion::new(&ctx, ew, eh)?;
+    let t = Instant::now();
+    motion.ready(true)?;
+    log::info!("smooth selftest: shaders compiled in {:.0} ms (GPU drivers cache them)", t.elapsed().as_secs_f64() * 1e3);
+    converter.bind_shift(&ctx, motion.shift_view());
+    let pool = ctx.command_pool(ctx.compute_family)?;
+    let cmd = ctx.command_buffer(pool)?;
+    let fence = ctx.fence()?;
+    // Records, submits and waits; returns how long the GPU took.
+    let run = |record: &mut dyn FnMut()| -> Result<Duration> {
+        // SAFETY: our own command buffer, idle between runs.
+        unsafe {
+            check(d.begin_command_buffer(cmd, &avk::CommandBufferBeginInfo::default()), "vkBeginCommandBuffer")?;
+            record();
+            check(d.end_command_buffer(cmd), "vkEndCommandBuffer")?;
+            let cmds = [cmd];
+            let t = Instant::now();
+            check(d.queue_submit(ctx.compute_queue, &[avk::SubmitInfo::default().command_buffers(&cmds)], fence), "vkQueueSubmit")?;
+            ctx.wait_fence(fence, "smooth selftest")?;
+            Ok(t.elapsed())
+        }
+    };
+    let host = avk::MemoryPropertyFlags::HOST_VISIBLE | avk::MemoryPropertyFlags::HOST_COHERENT;
+    // SAFETY: plain object creation, recording and submission on objects made here; the
+    // device is idle before anything is destroyed.
+    unsafe {
+        let buffer = |size: usize, usage| -> Result<(avk::Buffer, avk::DeviceMemory, *mut u8)> {
+            let b = check(d.create_buffer(&avk::BufferCreateInfo::default().size(size as u64).usage(usage), None), "vkCreateBuffer")?;
+            let m = ctx.bind_buffer_memory(b, host)?;
+            let p = check(d.map_memory(m, 0, avk::WHOLE_SIZE, avk::MemoryMapFlags::empty()), "vkMapMemory")? as *mut u8;
+            Ok((b, m, p))
+        };
+        let image = |format, usage, w, h| -> Result<(avk::Image, avk::DeviceMemory)> {
+            let info = avk::ImageCreateInfo::default()
+                .image_type(avk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(avk::Extent3D { width: w, height: h, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(avk::SampleCountFlags::TYPE_1)
+                .tiling(avk::ImageTiling::OPTIMAL)
+                .usage(usage);
+            let i = check(d.create_image(&info, None), "vkCreateImage")?;
+            Ok((i, ctx.bind_image_memory(i, avk::MemoryPropertyFlags::DEVICE_LOCAL)?))
+        };
+        let layout = |image, old, new| {
+            let all = avk::AccessFlags2::MEMORY_READ | avk::AccessFlags2::MEMORY_WRITE;
+            let barrier = [avk::ImageMemoryBarrier2::default()
+                .image(image)
+                .subresource_range(color_range())
+                .old_layout(old)
+                .new_layout(new)
+                .src_stage_mask(avk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(all)
+                .dst_stage_mask(avk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(all)];
+            d.cmd_pipeline_barrier2(cmd, &avk::DependencyInfo::default().image_memory_barriers(&barrier));
+        };
+        let (undefined, to_write, to_read) =
+            (avk::ImageLayout::UNDEFINED, avk::ImageLayout::TRANSFER_DST_OPTIMAL, avk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let (up, up_mem, up_ptr) = buffer(sources[0].len(), avk::BufferUsageFlags::TRANSFER_SRC)?;
+        let (down, down_mem, down_ptr) = buffer((cw * ch) as usize, avk::BufferUsageFlags::TRANSFER_DST)?;
+        let rgba = avk::Format::R8G8B8A8_UNORM;
+        let (nv12, nv12_mem) = image(avk::Format::G8_B8R8_2PLANE_420_UNORM, avk::ImageUsageFlags::TRANSFER_DST, cw, ch)?;
+        let (src, src_mem) = image(rgba, avk::ImageUsageFlags::SAMPLED | avk::ImageUsageFlags::TRANSFER_DST, sw, sh)?;
+        let view_info = avk::ImageViewCreateInfo::default()
+            .image(src)
+            .view_type(avk::ImageViewType::TYPE_2D)
+            .format(rgba)
+            .subresource_range(color_range());
+        let view = check(d.create_image_view(&view_info, None), "vkCreateImageView")?;
+        converter.bind_eyes(&ctx, view, view, None);
+
+        const INTERVAL_NS: i64 = 20_000_000;
+        let whole = [[0.0, 0.0, 1.0, 1.0]; 2];
+        let still = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        for (i, source) in sources.iter().enumerate() {
+            std::ptr::copy_nonoverlapping(source.as_ptr(), up_ptr, source.len());
+            run(&mut || {
+                layout(src, undefined, to_write);
+                let region = avk::BufferImageCopy {
+                    image_subresource: avk::ImageSubresourceLayers {
+                        aspect_mask: avk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_extent: avk::Extent3D { width: sw, height: sh, depth: 1 },
+                    ..Default::default()
+                };
+                d.cmd_copy_buffer_to_image(cmd, up, src, to_write, &[region]);
+                layout(src, to_write, to_read);
+            })?;
+            let took = run(&mut || motion.record_frame(&ctx, cmd, [view; 2], whole, i as u64, i as i64 * INTERVAL_NS, still))?;
+            log::info!("smooth selftest: kept frame {i} in {:.2} ms", took.as_secs_f64() * 1e3);
+        }
+        let left = proto::Fov { angle_left: -0.942, angle_right: 0.698, angle_up: 0.768, angle_down: -0.960 };
+        let fov = [left, proto::Fov { angle_left: -left.angle_right, angle_right: -left.angle_left, ..left }];
+        let mut made = false;
+        let took = run(&mut || {
+            layout(nv12, undefined, to_write);
+            made = motion.record_shift(&ctx, cmd, &fov, INTERVAL_NS + (ahead * INTERVAL_NS as f64) as i64).is_some();
+            converter.record(&ctx, cmd, whole, None, made, nv12);
+            converter.record_luma_readback(&ctx, cmd, down);
+        })?;
+        log::info!("smooth selftest: synthesized: {made}, {:.2} ms with the convert and readback", took.as_secs_f64() * 1e3);
+        let luma = std::slice::from_raw_parts(down_ptr, (cw * ch) as usize);
+        let out: Vec<u8> = luma.chunks(cw as usize).take(eh as usize).flat_map(|row| &row[..ew as usize]).copied().collect();
+        std::fs::write(out_path, &out).map_err(|e| e.to_string())?;
+
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(pool, None);
+        d.destroy_image_view(view, None);
+        for (i, m) in [(src, src_mem), (nv12, nv12_mem)] {
+            d.destroy_image(i, None);
+            d.free_memory(m, None);
+        }
+        for (b, m) in [(up, up_mem), (down, down_mem)] {
+            d.destroy_buffer(b, None);
+            d.free_memory(m, None);
+        }
+    }
+    motion.destroy(&ctx);
     converter.destroy(&ctx);
     Ok(())
 }

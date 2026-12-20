@@ -1,0 +1,33 @@
+#version 450
+// Motion smoothing, step 1: a game frame's eyes as small luma pictures (layer = eye), the size
+// motion is estimated at.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D left_eye;
+layout(set = 0, binding = 1) uniform sampler2D right_eye;
+layout(set = 0, binding = 5, r8) uniform writeonly image2DArray luma;
+
+layout(push_constant) uniform Push {
+    // uMin, vMin, uMax, vMax of each eye's image within its texture.
+    vec4 bounds[2];
+} pc;
+
+vec3 fetch(int eye, vec2 uv) {
+    return eye == 0 ? textureLod(left_eye, uv, 0.0).rgb : textureLod(right_eye, uv, 0.0).rgb;
+}
+
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    ivec2 size = imageSize(luma).xy;
+    if (any(greaterThanEqual(p.xy, size))) {
+        return;
+    }
+    vec4 b = pc.bounds[p.z];
+    vec2 uv = mix(b.xy, b.zw, (vec2(p.xy) + 0.5) / vec2(size));
+    // Four bilinear taps spread over the pixel: one alone would alias on fine detail, and
+    // aliasing moves differently from the picture.
+    vec2 q = 0.25 * (b.zw - b.xy) / vec2(size);
+    vec3 c = 0.25 * (fetch(p.z, uv - q) + fetch(p.z, uv + q) + fetch(p.z, uv + vec2(q.x, -q.y)) + fetch(p.z, uv + vec2(-q.x, q.y)));
+    imageStore(luma, p, vec4(dot(c, vec3(0.2126, 0.7152, 0.0722))));
+}

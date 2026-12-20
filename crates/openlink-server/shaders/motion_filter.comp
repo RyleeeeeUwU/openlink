@@ -1,0 +1,36 @@
+#version 450
+// Motion smoothing, step 4: a 3x3 vector median, which drops lone wrong matches without
+// blurring the edge between an object's motion and its background's.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 4) uniform sampler2DArray source;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2DArray motion;
+
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    ivec2 grid = imageSize(motion).xy;
+    if (any(greaterThanEqual(p.xy, grid))) {
+        return;
+    }
+    vec2 m[9];
+    for (int i = 0; i < 9; i++) {
+        ivec2 c = clamp(p.xy + ivec2(i % 3, i / 3) - 1, ivec2(0), grid - 1);
+        m[i] = texelFetch(source, ivec3(c, p.z), 0).xy;
+    }
+    vec2 best = m[4];
+    float best_sum = 1e9;
+    for (int k = 0; k < 9; k++) {
+        // The block's own motion first, so it wins ties.
+        int i = (k + 4) % 9;
+        float sum = 0.0;
+        for (int j = 0; j < 9; j++) {
+            sum += distance(m[i], m[j]);
+        }
+        if (sum < best_sum) {
+            best_sum = sum;
+            best = m[i];
+        }
+    }
+    imageStore(motion, p, vec4(best, 0.0, 0.0));
+}

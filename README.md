@@ -39,6 +39,7 @@ headset-side rows only differ where the PC side does.
 | PC hotspot (wireless, no router) | ✅ Done | ❌ Not working yet (hidden on Linux) |
 | SteamVR dashboard | ✅ Done | ✅ Done (laptops: Steam on the streaming GPU) |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
+| SteamVR motion smoothing | 🟡 Works with a simulated headset, not yet tried on a real one | ❔ Untested (same code, server not built there yet) |
 | High performance | ✅ High encoding performance | ✅ Unbelievable encoding performance |
 | Guided GUI setup | 🟡 Setup page checks and installs what the PC needs; pairing the headset is not guided yet | 🟡 Same, not yet tried on Linux |
 | Better GUI | ✅ Done | ❔ Untested (same code) |
@@ -70,6 +71,10 @@ What the rows mean:
   it with no router in between. Windows only for now. See [PC hotspot](#pc-hotspot).
 - **SteamVR throttling behavior:** the behavior chosen in SteamVR's per-app settings is applied
   to the stream.
+- **SteamVR motion smoothing:** the switch in SteamVR's settings (and its per-app override)
+  works. A game that cannot keep up with the headset is held at half its refresh rate, and the
+  desktop app synthesizes every other frame from the motion in the game's last two. The
+  statistics window shows how many. Expect small distortions around the edges of fast objects.
 - **High performance:** measured on an RX 6800 under Windows: convert 1–1.6 ms and encode
   10.3 ms per frame, overlapped (3.3 ms encode with foveated encoding). An RTX 4060 Laptop GPU
   encodes a full-size frame (4128x2208, 120 Mbit/s) in 5.7 ms (`--encode-selftest`). Every

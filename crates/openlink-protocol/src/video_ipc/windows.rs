@@ -233,6 +233,7 @@ mod tests {
             overlay: None,
             hmd_pose: [[0.0; 4]; 3],
             present_ns: 99,
+            smooth_content: Some(3),
         };
         let set = DriverVideoMsg::TextureSet(TextureSet {
             render_node: 42,

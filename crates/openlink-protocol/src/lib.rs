@@ -32,7 +32,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: [u8; 4] = *b"OLNK";
 /// Bumped on any incompatible change to a message below.
-pub const PROTOCOL_VERSION: u16 = 18;
+pub const PROTOCOL_VERSION: u16 = 19;
 
 /// [`HeadsetInfo::high_refresh_rates`] by model name, for the headset to probe before it has a
 /// `HeadsetInfo`.
@@ -654,8 +654,10 @@ pub struct DriverStats {
     /// Whether the driver holds the compositor until vsync (it would run unpaced otherwise).
     pub pacing_compositor: bool,
     /// The running application's throttling (frames skipped per frame), from SteamVR's
-    /// per-app video settings.
+    /// per-app video settings or for motion smoothing.
     pub throttle: u32,
+    /// Motion smoothing holds the game at half rate.
+    pub motion_smoothing: bool,
     /// SteamVR's own frame timing, when it reports any (`IVRServerDriverHost::GetFrameTimings`).
     pub game: Option<GameTiming>,
 }

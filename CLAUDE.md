@@ -39,6 +39,8 @@ adb logcat -s OpenLink
   `openlink --convert-selftest SRC.rgba 5710x6172 3172x3428 out.gray` runs the downscale alone
   (compare with `ffmpeg ... scale=...:flags=lanczos` for sharpness; 3172x3428 is a Quest 3's
   SteamVR 100% and full-resolution stream size, so that source size gives the 1:1 case).
+  `openlink --smooth-selftest PREVIOUS.rgba CURRENT.rgba SRC_WxH EYE_WxH out.gray [AHEAD]` runs
+  motion smoothing's frame synthesis alone.
   `openlink --hotspot-selftest [5|6] [SECONDS]` starts the PC hotspot alone and stops it again.
 - Quest debug properties (`adb shell setprop …`): `debug.openlink.server <ip>` (skip LAN discovery),
   `debug.openlink.freeze 1`, `debug.openlink.swap_eyes 1`,
@@ -123,6 +125,10 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   `--encode-selftest` while a stream is running: both share the video engine. Check any encoder change's output with FFmpeg
   (`ffmpeg -err_detect +bitstream -i out.h265 -f null -`): the Quest decoder only says
   "Unsupported input buffer".
+- **Motion smoothing**: SteamVR only passes the setting to a direct mode driver. The driver
+  (`smoothing.rs`, `direct_mode.rs`) holds a slow game at half rate in `PostPresent` and resends
+  its last frame for the vsyncs it misses; the server synthesizes those (`video/motion.rs`).
+  Keep the HMD's tracking system name `Oculus`: SteamVR disables the setting for `oculus`.
 - **Audio**: 48 kHz s16 PCM in 5 ms datagrams both ways, with an adaptive `JitterBuffer`
   (`protocol/src/audio.rs`) on each receiver. Linux server creates PipeWire `Audio/Sink` and
   `Audio/Source` streams named "OpenLink" only while a headset is connected

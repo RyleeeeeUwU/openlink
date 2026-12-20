@@ -362,6 +362,12 @@ pub struct DmabufAttributes_t {
 /// and throttled frames (bits 8-11), as the driver applies them.
 pub const VRCompositor_PredictionMask: u32 = 0xF0;
 pub const VRCompositor_ThrottleMask: u32 = 0xF00;
+/// What SteamVR hands `GetFrameTiming` in the same field (overlapping the throttle mask, so
+/// they must be replaced): the user's motion smoothing choice for the running application, and
+/// whether that asked to be throttled (`ForceInterleavedReprojectionOn`).
+pub const VRCompositor_ReprojectionMotion_Enabled: u32 = 0x100;
+pub const VRCompositor_ReprojectionMotion_ForcedOn: u32 = 0x200;
+pub const VRCompositor_ReprojectionMotion_AppThrottled: u32 = 0x400;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

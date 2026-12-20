@@ -21,6 +21,7 @@
 
 use crate::host::host;
 use crate::ovr::*;
+use crate::smoothing::{vsync_to_fill, Smoothing};
 use crate::video;
 use openlink_protocol::time::monotonic_ns;
 use openlink_protocol::video_ipc::{self as vipc, DriverVideoMsg, RawAttachment};
@@ -138,6 +139,18 @@ struct Compositor {
     last_present_vsync: u64,
     doubled_vsync: u64,
     doubled_streak: u32,
+    /// The game's last frame, to be sent again for the vsyncs it leaves out (motion smoothing).
+    last_game: Option<GameFrame>,
+}
+
+/// A frame of the game's as it was streamed ([`send_frame`]'s arguments).
+#[derive(Clone, Copy)]
+struct GameFrame {
+    base: [SubmitLayerPerEye_t; 2],
+    overlay: Option<[SubmitLayerPerEye_t; 2]>,
+    content: u64,
+    /// The vsync it is for.
+    slot_ns: i64,
 }
 
 impl Default for Compositor {
@@ -151,6 +164,7 @@ impl Default for Compositor {
             last_present_vsync: 0,
             doubled_vsync: 0,
             doubled_streak: 0,
+            last_game: None,
             sets: Vec::new(),
             pending: Vec::new(),
             presents: VecDeque::new(),
@@ -187,10 +201,74 @@ pub fn counters() -> Counters {
     with(|c| Counters { frames_sent: c.frames_sent, starved: c.starved, ..c.totals })
 }
 
-/// Whether `PostPresent` holds the compositor until vsync, and the running application's
-/// throttling (frames skipped per frame).
-pub fn pacing() -> (bool, u32) {
-    (PACE_PRESENTS.load(Ordering::Acquire), FRAMES_TO_THROTTLE.load(Ordering::Acquire))
+/// Whether `PostPresent` holds the compositor until vsync, the running application's
+/// throttling (frames skipped per frame), and whether that is for motion smoothing.
+pub fn pacing() -> (bool, u32, bool) {
+    let chosen = FRAMES_TO_THROTTLE.load(Ordering::Acquire);
+    let halved = SMOOTHING.lock().unwrap().halves();
+    (PACE_PRESENTS.load(Ordering::Acquire), chosen.max(halved as u32), halved && chosen == 0)
+}
+
+/// Motion smoothing, as SteamVR's settings ask for it. Locked after `COMPOSITOR`, if both are.
+static SMOOTHING: Mutex<Smoothing> = Mutex::new(Smoothing::new());
+
+/// The game's frame time lately, from SteamVR's frame timing: decides with the missed frames
+/// whether motion smoothing holds it at half rate.
+pub fn note_game_cost(ms: f32) {
+    let period = VSYNC_PERIOD_NS.load(Ordering::Acquire);
+    if period > 0 {
+        SMOOTHING.lock().unwrap().cost(ms * 1e6 / period as f32, Instant::now());
+    }
+}
+
+/// Tells motion smoothing about a present of `base`. Returns what the server needs to
+/// synthesize the frames the game misses ([`DriverVideoMsg::Frame`]'s `smooth_content`).
+fn smooth(content: u64, repeat: bool, game: bool, now: Instant) -> Option<u64> {
+    let mut s = SMOOTHING.lock().unwrap();
+    if !game {
+        s.reset();
+        return None;
+    }
+    if s.present(repeat, now) {
+        if s.halves() {
+            log::info!("motion smoothing: the game does not keep up; half rate, every other frame synthesized");
+        } else {
+            log::info!("motion smoothing: the game keeps up again; full rate");
+        }
+    }
+    s.enabled().then_some(content)
+}
+
+/// How many vsyncs apart the game's frames are meant to be, and whether motion smoothing has
+/// the driver hold them that far apart ([`Smoothing::halves`], and whether it overruns).
+/// SteamVR's own throttling paces the game without the driver.
+fn game_pace() -> (u32, Option<bool>) {
+    let s = SMOOTHING.lock().unwrap();
+    let held = s.halves().then(|| s.overruns());
+    (1 + FRAMES_TO_THROTTLE.load(Ordering::Acquire).max(held.is_some() as u32), held)
+}
+
+/// At each vsync, with motion smoothing on: if the game has no frame for this vsync or leaves
+/// out the next one, sends its last frame again for it, from which the server synthesizes one.
+fn fill_vsync(vsync_ns: i64, period: i64) {
+    if !SMOOTHING.lock().unwrap().enabled() {
+        return;
+    }
+    with(|c| {
+        let Some(last) = c.last_game else { return };
+        let sent = LAST_SLOT_NS.load(Ordering::Acquire);
+        let (every, held) = game_pace();
+        let Some(slot) = vsync_to_fill(vsync_ns, period, last.slot_ns, sent, every) else { return };
+        if every == 1 || held.is_some() {
+            // Left out although the game runs at full rate (or is held, where it only looks at
+            // whether it fits again).
+            smooth(last.content, true, true, Instant::now());
+        }
+        LAST_SLOT_NS.store(slot, Ordering::Release);
+        // No sync texture: the compositor finished with these textures when they were first sent,
+        // and is given them back only after two newer frames.
+        send_frame(c, &last.base, last.overlay.as_ref(), slot, Some(last.content), 0);
+    })
 }
 
 pub fn stats() -> CompositorStats {
@@ -376,6 +454,7 @@ fn send_frame(
     base: &[SubmitLayerPerEye_t; 2],
     overlay: Option<&[SubmitLayerPerEye_t; 2]>,
     vsync_ns: i64,
+    smooth_content: Option<u64>,
     sync_texture: SharedTextureHandle_t,
 ) {
     let streamable = |h: SharedTextureHandle_t| {
@@ -402,6 +481,7 @@ fn send_frame(
         // only overlays, reports the game's pose and is blended into the game's frame.)
         hmd_pose: base[0].mHmdPose,
         present_ns: vsync_ns,
+        smooth_content,
     };
     // Windows: the server's reads wait for the compositor's writes through a fence signalled
     // here. Linux: nothing to do (implicit dmabuf fences).
@@ -423,9 +503,8 @@ fn send_frame(
 unsafe extern "C" fn present(_this: *mut c_void, sync_texture: SharedTextureHandle_t) {
     crate::guard((), || {
         let now = Instant::now();
-        // The vsync this frame is for, taken first so the frame's stamp, the pacing and the
-        // diagnostics agree on it.
-        let slot = claim_slot(monotonic_ns());
+        // Taken first, so waiting for the lock does not move the frame to another vsync.
+        let now_ns = monotonic_ns();
         let should_log = with(|c| {
             let layers = std::mem::take(&mut c.pending);
             // Stream the first layer we can read (an application's own layer uses textures
@@ -454,12 +533,17 @@ unsafe extern "C" fn present(_this: *mut c_void, sync_texture: SharedTextureHand
                     (!s.compositor && area(s) * 4 >= eye_area, area(s))
                 })
             };
-            if let Some(base) = layers
+            let base = layers
                 .iter()
                 .filter(|l| l.iter().all(|e| streamable(e.hTexture)))
-                .max_by_key(|l| rank(l[0].hTexture))
-            {
-                if base[0].hTexture == c.last_texture {
+                .max_by_key(|l| rank(l[0].hTexture));
+            if base.is_none() {
+                claim_slot(now_ns, None);
+                c.last_game = None;
+            }
+            if let Some(base) = base {
+                let repeat = base[0].hTexture == c.last_texture;
+                if repeat {
                     c.repeated_content += 1;
                     c.totals.repeated += 1;
                 } else {
@@ -480,7 +564,19 @@ unsafe extern "C" fn present(_this: *mut c_void, sync_texture: SharedTextureHand
                         .filter(|l| is_compositor(l) && l.iter().all(|e| streamable(e.hTexture)))
                         .max_by_key(|l| rank(l[0].hTexture).1)
                 };
-                send_frame(c, base, overlay, slot, sync_texture);
+                let game = !is_compositor(base);
+                let smooth_content = smooth(c.totals.new, repeat, game, now);
+                // The vsync this frame is for: its stamp, the pacing and the diagnostics agree
+                // on it. A game held at half rate gets every other one.
+                let after = c.last_game.filter(|_| game && !repeat && game_pace().1.is_some()).map(|g| g.slot_ns);
+                let slot = claim_slot(now_ns, after);
+                if !game {
+                    c.last_game = None;
+                } else if !repeat {
+                    let (base, overlay) = (*base, overlay.copied());
+                    c.last_game = Some(GameFrame { base, overlay, content: c.totals.new, slot_ns: slot });
+                }
+                send_frame(c, base, overlay, slot, smooth_content, sync_texture);
             }
             c.layer_counts.push_back(layers.len());
             c.presents.push_back(now);
@@ -538,6 +634,7 @@ static FRAMES_TO_PREDICT: AtomicU32 = AtomicU32::new(0);
 unsafe extern "C" fn post_present(_this: *mut c_void, throttling: *const Throttling_t) {
     crate::guard((), || {
         wait_for_vsync();
+        hold_game();
         // SAFETY: SteamVR passes a valid pointer, or null.
         let Some(t) = (unsafe { throttling.as_ref() }) else { return };
         let throttle = t.nFramesToThrottle.min(0xF);
@@ -551,17 +648,27 @@ unsafe extern "C" fn post_present(_this: *mut c_void, throttling: *const Throttl
     })
 }
 
-/// Reports what the driver applies: the throttle and prediction counts from `PostPresent` in
-/// the reprojection flags. Anything else SteamVR put there (motion smoothing bits, which overlap
-/// the throttle mask) is cleared, as the header asks, or it would be read as throttling.
+/// Takes the user's motion smoothing choice from the reprojection flags, where SteamVR puts it,
+/// and replaces it with what the driver applies: the throttle and prediction counts from
+/// `PostPresent`, or motion smoothing's if those are higher (for SteamVR's frame timing graph
+/// and pose prediction; the holding back itself is [`hold_game`]'s). (Its bits overlap the throttle
+/// mask: left in place, as the header warns, they would be read as throttling.)
 unsafe extern "C" fn get_frame_timing(_this: *mut c_void, timing: *mut DriverDirectMode_FrameTiming) {
     crate::guard((), || {
         // SAFETY: SteamVR passes a valid pointer, or null.
         let Some(t) = (unsafe { timing.as_mut() }) else { return };
-        let throttle = FRAMES_TO_THROTTLE.load(Ordering::Acquire);
-        let predict = FRAMES_TO_PREDICT.load(Ordering::Acquire);
+        let mut s = SMOOTHING.lock().unwrap();
+        if s.set_flags(t.m_nReprojectionFlags) {
+            log::info!("motion smoothing: {} (flags {:#x})", if s.enabled() { "on" } else { "off" }, t.m_nReprojectionFlags);
+        }
+        let throttle = FRAMES_TO_THROTTLE.load(Ordering::Acquire).max(s.halves() as u32);
+        // A game that takes more than one vsync per frame is shown one later than at full rate.
+        let predict = FRAMES_TO_PREDICT.load(Ordering::Acquire).max(s.overruns() as u32);
         t.m_nReprojectionFlags =
             (predict << 4 & VRCompositor_PredictionMask) | (throttle << 8 & VRCompositor_ThrottleMask);
+        if s.enabled() && s.halves() {
+            t.m_nReprojectionFlags |= VRCompositor_ReprojectionMotion;
+        }
     })
 }
 
@@ -608,7 +715,10 @@ fn pace_check(c: &mut Compositor) {
 /// present already took it, so one frame goes out per vsync. Half a period of slack absorbs
 /// the headset's phase shifts of the vsync thread. Also counts the vsyncs that passed without
 /// a present, for the log.
-fn claim_slot(now_ns: i64) -> i64 {
+///
+/// `after`: the vsync of the game's last frame, when motion smoothing holds it at half rate;
+/// this one is then for two vsyncs later at the earliest.
+fn claim_slot(now_ns: i64, after: Option<i64>) -> i64 {
     let period = VSYNC_PERIOD_NS.load(Ordering::Acquire);
     let mut slot = target_vsync_ns(now_ns);
     if period <= 0 {
@@ -617,6 +727,12 @@ fn claim_slot(now_ns: i64) -> i64 {
     let last = LAST_SLOT_NS.load(Ordering::Acquire);
     if PACE_PRESENTS.load(Ordering::Acquire) {
         while slot < last + period / 2 {
+            slot += period;
+        }
+    }
+    // (Further ahead than that, the game's last frame is from before the vsync thread moved.)
+    if let Some(after) = after.filter(|&a| a < slot + period) {
+        while slot < after + period * 3 / 2 {
             slot += period;
         }
     }
@@ -735,6 +851,19 @@ fn wait_for_vsync() {
     }
 }
 
+/// `PostPresent` for a game at half rate (motion smoothing): blocks until the game is to start
+/// its next frame, which SteamVR lets it do once this returns. That frame is for two vsyncs
+/// after the one just presented: the game starts at that one if it needs both intervals, else
+/// a vsync later, so that its picture is no older than it has to be.
+fn hold_game() {
+    let Some(overruns) = game_pace().1 else { return };
+    let Some(slot) = with(|c| c.last_game.map(|g| g.slot_ns)) else { return };
+    let period = VSYNC_PERIOD_NS.load(Ordering::Acquire);
+    let start = if overruns { slot } else { slot + period };
+    let wait = (start - monotonic_ns()).clamp(0, 3 * period.clamp(0, 35_000_000));
+    std::thread::sleep(Duration::from_nanos(wait as u64));
+}
+
 /// When the last vsync event fired and the period, for stamping frames with the vsync they
 /// were presented for.
 static LAST_VSYNC_NS: AtomicI64 = AtomicI64::new(0);
@@ -811,10 +940,12 @@ impl VsyncThread {
                                 d.shift_sum_ns += shift;
                             }
                         }
-                        LAST_VSYNC_NS.store(monotonic_ns(), Ordering::Release);
+                        let vsync_ns = monotonic_ns();
+                        LAST_VSYNC_NS.store(vsync_ns, Ordering::Release);
                         VSYNC_PERIOD_NS.store(period.as_nanos() as i64, Ordering::Release);
                         host().vsync_event(0.0);
                         *VSYNC_COUNT.lock().unwrap() += 1;
+                        crate::guard((), || fill_vsync(vsync_ns, period.as_nanos() as i64));
                     }
                 })
                 .expect("spawn vsync thread")

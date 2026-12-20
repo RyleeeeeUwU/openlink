@@ -534,8 +534,12 @@ fn game(ui: &mut egui::Ui, v: &View) {
             row(
                 ui,
                 "Throttling",
-                "SteamVR's per-app throttling: the game renders every other (or third...) vsync on purpose.",
-                format!("{} frame(s) skipped per frame", d.throttle),
+                "SteamVR's per-app throttling or motion smoothing: the game renders every other (or third...) vsync on purpose.",
+                format!(
+                    "{} frame(s) skipped per frame{}",
+                    d.throttle,
+                    if d.motion_smoothing { " (motion smoothing)" } else { "" }
+                ),
             );
         }
     });
@@ -619,6 +623,12 @@ fn encoder(ui: &mut egui::Ui, v: &View) {
                 budget,
                 format!("{:.2} ms, worst {:.2} ms", e.encode_ms, e.encode_max_ms),
             ),
+        );
+        row(
+            ui,
+            "Motion smoothing",
+            "Frames synthesized from the game's last two because it had no new one (SteamVR's motion smoothing setting).",
+            format!("{:.0} frames/s synthesized", e.synthesized_fps),
         );
         row(
             ui,

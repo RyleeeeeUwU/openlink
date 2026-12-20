@@ -105,6 +105,8 @@ pub struct EncoderStats {
     pub encode_max_ms: f32,
     /// Frames SteamVR presented while the encoder was still busy (only the newest is encoded).
     pub skipped: u32,
+    /// Frames a second that motion smoothing made up for ones the game missed.
+    pub synthesized_fps: f32,
     /// Frames the network sender was still busy with when the next was ready.
     pub send_errors: u32,
 }

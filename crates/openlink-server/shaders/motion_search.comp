@@ -1,0 +1,153 @@
+#version 450
+// Motion smoothing, step 3, run from the smallest pyramid level to the largest: how each 8x8
+// block of the current game frame moved since the previous one. One invocation per block.
+//
+// The head's rotation between the frames is taken out first (the previous frame is read as if
+// seen from the current orientation): what is left is what the headset's own reprojection
+// cannot know, the motion of objects and controllers and the parallax of head movement.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 2) uniform sampler2DArray current;
+layout(set = 0, binding = 3) uniform sampler2DArray previous;
+// The next smaller level's motion.
+layout(set = 0, binding = 4) uniform sampler2DArray parent;
+// xy: motion in fractions of the eye (x right, y down). z: mean difference it leaves.
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2DArray motion;
+
+layout(push_constant) uniform Push {
+    // Tangents of each eye's left, right, up and down angles.
+    vec4 fov[2];
+    // Rows of the rotation from the current head orientation to the previous one.
+    vec4 rotation[3];
+    int level;
+    // The smallest level has no parent: search widely.
+    int coarsest;
+} pc;
+
+const int BLOCK = 8;
+// The samples compared for a block are this many pixels apart, so they reach into its
+// neighbours: 12 pixels wide. With only its own 8, blocks in flat areas and between evenly
+// spaced edges often matched a wrong motion, which tore thin bars apart (a fast bright square
+// with bars: 32.7 dB against the true frame at worst, 39.2 with this; 2 and 2.5 were no better).
+const float SPREAD = 1.5;
+// How far the smallest level is searched, in its pixels (8 of the largest level's each):
+// 6% of the eye's width, each way.
+const int REACH = 6;
+// Cost per pixel of straying from the parent's motion: keeps flat areas, where every motion
+// fits, moving with their surroundings.
+const float STRAY = 0.0012;
+// A block that fits nothing (revealed background, a cut) is left where it is.
+const float NO_MATCH = 0.12;
+
+vec2 to_previous(int eye, vec2 uv) {
+    vec4 f = pc.fov[eye];
+    vec3 d = vec3(mix(f.x, f.y, uv.x), mix(f.z, f.w, uv.y), -1.0);
+    vec3 q = vec3(dot(pc.rotation[0].xyz, d), dot(pc.rotation[1].xyz, d), dot(pc.rotation[2].xyz, d));
+    vec2 t = q.xy / max(-q.z, 0.05);
+    return vec2((t.x - f.x) / (f.y - f.x), (t.y - f.z) / (f.w - f.z));
+}
+
+int eye;
+vec2 texel;
+vec2 center;
+// The rotation, linear over one block.
+vec2 origin;
+mat2 jacobian;
+float block[BLOCK * BLOCK];
+
+vec2 offset(int i) {
+    return (vec2(i % BLOCK, i / BLOCK) - 0.5 * float(BLOCK - 1)) * SPREAD * texel;
+}
+
+// Mean absolute difference if the block moved by `m`. Pixels that were outside the previous
+// picture do not count; a block mostly outside matches nothing.
+float difference(vec2 m) {
+    float sum = 0.0;
+    float n = 0.0;
+    for (int i = 0; i < BLOCK * BLOCK; i++) {
+        vec2 uv = origin + jacobian * (offset(i) - m);
+        if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
+            sum += abs(block[i] - textureLod(previous, vec3(uv, eye), float(pc.level)).r);
+            n += 1.0;
+        }
+    }
+    return n * 2.0 < float(BLOCK * BLOCK) ? 1.0 : sum / n;
+}
+
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    ivec2 grid = imageSize(motion).xy;
+    if (any(greaterThanEqual(p.xy, grid))) {
+        return;
+    }
+    eye = p.z;
+    texel = 1.0 / vec2(textureSize(current, pc.level).xy);
+    center = (vec2(p.xy) + 0.5) / vec2(grid);
+    origin = to_previous(eye, center);
+    vec2 h = 4.0 * texel;
+    jacobian = mat2((to_previous(eye, center + vec2(h.x, 0.0)) - to_previous(eye, center - vec2(h.x, 0.0))) / (2.0 * h.x),
+                    (to_previous(eye, center + vec2(0.0, h.y)) - to_previous(eye, center - vec2(0.0, h.y))) / (2.0 * h.y));
+    for (int i = 0; i < BLOCK * BLOCK; i++) {
+        block[i] = textureLod(current, vec3(center + offset(i), eye), float(pc.level)).r;
+    }
+
+    // Every candidate goes through one loop with one call of `difference`. Written out as a loop
+    // per kind of candidate, the call was inlined eight times over, and AMD's driver took 17 s to
+    // compile the shader.
+    int side = 2 * REACH + 1;
+    // Standing still, then either the wide search or the parent's motions and two refinements.
+    int searched = pc.coarsest != 0 ? 1 + side * side : 1 + 9 + 2 * 9;
+    // Then the neighbours of the best one, for its fraction of a pixel.
+    int count = searched + (pc.level == 0 ? 4 : 0);
+    vec2 expected = pc.coarsest != 0 ? vec2(0.0) : textureLod(parent, vec3(center, eye), 0.0).xy;
+    ivec2 pgrid = textureSize(parent, 0).xy;
+    ivec2 pc0 = ivec2(floor(center * vec2(pgrid)));
+    vec2 best = vec2(0.0);
+    float best_diff = 1.0;
+    float best_cost = 1e9;
+    vec2 from = vec2(0.0);
+    float beside[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    for (int i = 0; i < count; i++) {
+        vec2 m = vec2(0.0);
+        if (i >= searched) {
+            int k = i - searched;
+            m = best + (k % 2 == 0 ? -1.0 : 1.0) * (k < 2 ? vec2(texel.x, 0.0) : vec2(0.0, texel.y));
+        } else if (i > 0 && pc.coarsest != 0) {
+            m = vec2((i - 1) % side - REACH, (i - 1) / side - REACH) * texel;
+        } else if (i > 0 && i < 10) {
+            // The surrounding parent blocks' motions, each whole: at an object's edge the block
+            // belongs to one side or the other, not to an average.
+            ivec2 c = clamp(pc0 + ivec2((i - 1) % 3, (i - 1) / 3) - 1, ivec2(0), pgrid - 1);
+            m = texelFetch(parent, ivec3(c, eye), 0).xy;
+        } else if (i > 0) {
+            int k = (i - 10) % 9;
+            if (k == 0) {
+                from = best;
+            }
+            m = from + (vec2(k % 3, k / 3) - 1.0) * texel;
+        }
+        float diff = difference(m);
+        if (i >= searched) {
+            beside[i - searched] = diff;
+            continue;
+        }
+        float cost = diff + STRAY * length((m - expected) / texel);
+        if (cost < best_cost) {
+            best = m;
+            best_cost = cost;
+            best_diff = diff;
+        }
+    }
+    // Below a pixel: the minimum of a parabola through the neighbours. One pixel here is about
+    // four in the headset. A picture that stands still stays exactly still.
+    if (pc.level == 0 && best_diff > 1e-4) {
+        vec2 curve = vec2(beside[0] + beside[1], beside[2] + beside[3]) - 2.0 * best_diff;
+        vec2 slope = vec2(beside[0] - beside[1], beside[2] - beside[3]);
+        best += mix(vec2(0.0), texel * clamp(0.5 * slope / max(curve, vec2(1e-5)), -0.5, 0.5), greaterThan(curve, vec2(1e-5)));
+    }
+    if (best_diff > NO_MATCH) {
+        best = vec2(0.0);
+    }
+    imageStore(motion, p, vec4(best, best_diff, 0.0));
+}

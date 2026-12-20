@@ -10,6 +10,8 @@ use ash::vk;
 use openlink_protocol::foveation::Foveation;
 
 static SPIRV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rgba_to_nv12.comp.spv"));
+/// The variant that also moves the eyes' picture, for motion smoothing.
+static SPIRV_SMOOTH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rgba_to_nv12_smooth.comp.spv"));
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -39,6 +41,7 @@ pub struct Converter {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    pipeline_smooth: vk::Pipeline,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     sampler: vk::Sampler,
@@ -134,6 +137,12 @@ impl Converter {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            // Only in the motion smoothing variant, and only bound once that is in use.
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(6)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         // SAFETY: valid create infos throughout.
         unsafe {
@@ -156,27 +165,13 @@ impl Converter {
                 "vkCreatePipelineLayout",
             )?;
             undo.push(move |c| c.device.destroy_pipeline_layout(layout, None));
-            let code = ash::util::read_spv(&mut std::io::Cursor::new(SPIRV)).map_err(|e| e.to_string())?;
-            let module = check(
-                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None),
-                "vkCreateShaderModule",
-            )?;
-            undo.push(move |c| c.device.destroy_shader_module(module, None));
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            let pipeline = d
-                .create_compute_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],
-                    None,
-                )
-                .map_err(|(_, e)| format!("vkCreateComputePipelines: {e:?}"))?[0];
+            let pipeline = ctx.compute_pipeline(SPIRV, layout)?;
             undo.push(move |c| c.device.destroy_pipeline(pipeline, None));
+            let pipeline_smooth = ctx.compute_pipeline(SPIRV_SMOOTH, layout)?;
+            undo.push(move |c| c.device.destroy_pipeline(pipeline_smooth, None));
 
             let sizes = [
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 4 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 5 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 2 },
             ];
             let pool = check(
@@ -211,9 +206,7 @@ impl Converter {
                 c.device.free_memory(y_memory, None);
             });
             let cbcr = plane(ctx, vk::Format::R8G8_UNORM, width / 2, height / 2)?;
-            // Done: only the shader module goes (the pipeline keeps what it needs).
             undo.disarm();
-            d.destroy_shader_module(module, None);
             let storage = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
             let (yi, ci) = (storage(y.view), storage(cbcr.view));
             d.update_descriptor_sets(
@@ -235,6 +228,7 @@ impl Converter {
                 set_layout,
                 layout,
                 pipeline,
+                pipeline_smooth,
                 pool,
                 set,
                 sampler,
@@ -293,15 +287,33 @@ impl Converter {
         };
     }
 
+    /// Where [`Self::record`] reads how to move the eyes' picture when it is `smooth`
+    /// ([`super::motion::Motion::shift_view`], in `GENERAL`). Only call while no submitted work
+    /// uses the descriptor set.
+    pub fn bind_shift(&self, ctx: &Context, shift: vk::ImageView) {
+        let info = [vk::DescriptorImageInfo::default()
+            .sampler(self.sampler)
+            .image_view(shift)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(6)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&info);
+        // SAFETY: valid set; not in use (caller's contract).
+        unsafe { ctx.device.update_descriptor_sets(&[write], &[]) };
+    }
+
     /// Records the conversion, then the copy of Y and CbCr into `nv12`'s planes. The eye
     /// textures must already be in `SHADER_READ_ONLY_OPTIMAL`, and `nv12` in
-    /// `TRANSFER_DST_OPTIMAL`.
+    /// `TRANSFER_DST_OPTIMAL`. `smooth`: the eyes' picture is moved by the bound shift.
     pub fn record(
         &mut self,
         ctx: &Context,
         cmd: vk::CommandBuffer,
         bounds: [[f32; 4]; 2],
         overlay_bounds: Option<[[f32; 4]; 2]>,
+        smooth: bool,
         nv12: vk::Image,
     ) {
         let d = &ctx.device;
@@ -356,7 +368,7 @@ impl Converter {
         // SAFETY: recording into a command buffer in the recording state; all handles valid.
         unsafe {
             d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&pre));
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, if smooth { self.pipeline_smooth } else { self.pipeline });
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
             d.cmd_push_constants(
                 cmd,
@@ -446,6 +458,7 @@ impl Converter {
             d.destroy_sampler(self.sampler, None);
             d.destroy_descriptor_pool(self.pool, None);
             d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline(self.pipeline_smooth, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
         }

@@ -103,6 +103,10 @@ pub enum DriverVideoMsg {
         hmd_pose: [[f32; 4]; 3],
         /// The vsync this frame was presented for (`time::monotonic_ns`).
         present_ns: i64,
+        /// SteamVR's motion smoothing is on for the application in `eyes`: a number that changes
+        /// with each new picture from it. A frame with the number of the one before repeats that
+        /// picture, and the server synthesizes the missing one instead.
+        smooth_content: Option<u64>,
     },
 }
 

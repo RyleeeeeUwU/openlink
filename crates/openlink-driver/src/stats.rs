@@ -63,7 +63,7 @@ impl Sampler {
         self.last_report = Some((now, counters));
         let secs = (now - since).as_secs_f32();
         let rate = |a: u64, b: u64| a.saturating_sub(b) as f32 / secs;
-        let (pacing_compositor, throttle) = direct_mode::pacing();
+        let (pacing_compositor, throttle, motion_smoothing) = direct_mode::pacing();
         let a = std::mem::take(&mut self.acc);
         let game = (a.frames > 0).then(|| {
             let n = a.frames as f64;
@@ -85,6 +85,7 @@ impl Sampler {
             starved_per_s: rate(counters.starved, last.starved),
             pacing_compositor,
             throttle,
+            motion_smoothing,
             game,
         })
     }
@@ -106,22 +107,35 @@ impl Sampler {
                     log::info!("SteamVR frame timing: {size}-byte records, {frames} per call");
                     self.mode = Some(m);
                 }
+                let mut costs = (0.0, 0u32);
                 for t in out.iter() {
-                    self.add(t);
+                    if self.add(t) {
+                        // The game's longer half: on the GPU (with the compositor, which shares
+                        // it) or on the CPU, from its poses to its frame.
+                        let gpu = t.m_flPreSubmitGpuMs + t.m_flPostSubmitGpuMs + t.m_flCompositorRenderGpuMs;
+                        let cost = gpu.max(t.m_flNewFrameReadyMs - t.m_flNewPosesReadyMs);
+                        if cost > 0.0 && cost < 1000.0 {
+                            costs = (costs.0 + cost, costs.1 + 1);
+                        }
+                    }
+                }
+                if costs.1 > 0 {
+                    direct_mode::note_game_cost(costs.0 / costs.1 as f32);
                 }
                 return;
             }
         }
     }
 
-    fn add(&mut self, t: &Compositor_FrameTiming) {
+    /// Counts a frame; `false` if it is empty or was counted before.
+    fn add(&mut self, t: &Compositor_FrameTiming) -> bool {
         // Unfilled records, and frames already counted. A restarted compositor counts from 0
         // again: a jump back by more than a few seconds of frames starts over.
         if t.m_nFrameIndex == 0 {
-            return;
+            return false;
         }
         if t.m_nFrameIndex <= self.last_frame && self.last_frame - t.m_nFrameIndex < 2000 {
-            return;
+            return false;
         }
         self.last_frame = t.m_nFrameIndex;
         let a = &mut self.acc;
@@ -142,5 +156,6 @@ impl Sampler {
         if t.m_nReprojectionFlags & reprojection != 0 {
             a.reprojected += 1;
         }
+        true
     }
 }

@@ -220,6 +220,7 @@ mod tests {
             overlay: None,
             hmd_pose: [[0.0; 4]; 3],
             present_ns: 99,
+            smooth_content: Some(3),
         };
         a.send(&crate::encode(&msg), &[file.as_raw_fd(), file.as_raw_fd()]).unwrap();
 

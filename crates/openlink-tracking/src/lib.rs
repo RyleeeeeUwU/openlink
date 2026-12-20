@@ -17,7 +17,7 @@
 //!    (negative: "this pose is N ms old") and SteamVR's own predictor carries it to the exact
 //!    photon time it needs, exactly as it does for Index controllers.
 //! 4. SteamVR predicts to its vsync; the driver carries controllers most of the way from there
-//!    to the photons itself, following the swing's acceleration ([`SwingPredictor`]).
+//!    to the photons itself, along the arc of the swing ([`SwingPredictor`]).
 //!
 //! The head pose works the same way. Any residual head error is removed on the headset by
 //! reprojecting each frame from the pose it was rendered with to the actual display pose.

@@ -60,14 +60,17 @@ snaps back. That is the floppy-saber feel.
    to its own photon time with its own model, exactly as it does for Index controllers. Poses go
    to `TrackedDevicePoseUpdated` from the link thread the moment they arrive, not on the next
    `RunFrame`.
-   SteamVR predicts to its vsync. From there to the photons (32 ms on a Quest 3 at 90 Hz over
-   USB) the driver carries the controllers itself, over 70% of the measured latency, with the
-   acceleration of the last 15 ms (`openlink-tracking`'s `SwingPredictor`). SteamVR assumes
-   constant velocity, which used to cover 60% of that latency: swings in Beat Saber felt less
-   responsive than over Link, and an extra frame of SteamVR prediction made them sloppier
-   instead. Simulated swings showed the same trade: 20 ms behind the hand at 60%; at 100%
-   12 ms, but overshooting by 40 degrees (p99) instead of 25. With the acceleration they trail
-   by 11 ms and overshoot by 20. These are simulations, not measurements on a headset.
+   SteamVR predicts to its vsync. From there to the photons (27-32 ms on a Quest 3 at 90 Hz over
+   USB) the driver carries the controllers itself, over 25% of the measured latency
+   (`openlink-tracking`'s `SwingPredictor`). It moves the controller as a rigid body: a wrist
+   flick turns it by 75 degrees or more within the prediction, and SteamVR's straight line
+   takes the position off that arc. Following position and rotation each with its own
+   acceleration was worse still: on a headset the centre of rotation flopped about. In simulated
+   flicks the wrist strayed 14 cm that way, 10 cm in a straight line and 1 cm as a rigid body.
+   SteamVR gets the chord of its part of the arc as the velocity.
+   The share is kept low because prediction only learns of a swing's end once the hand brakes:
+   at 70% it felt responsive on a headset but flew past the end of even small swings, too sloppy
+   for Beat Saber. 25%, with braking believed in full, costs about 8 ms of lag in simulation.
 4. **Stale data holds still.** If a sample is more than 100 ms old (a Wi-Fi stall), velocities
    are zeroed so SteamVR holds the pose instead of extrapolating it across the room.
 5. **Head error is fixed on the headset.** Each frame carries the pose SteamVR rendered it with.
@@ -85,7 +88,8 @@ identical for Quest 2, Touch Plus and Touch Pro). The driver converts with
 linear velocity (`v + ω × r`).
 
 Names follow Meta's own driver (Link), which games look for: the HMD is tracking system
-`oculus`, manufacturer `Oculus`, model `Miramar` for a Quest 2 (Link uses the code name) and the
+`Oculus` (Link's is `oculus`, for which SteamVR's settings refuse motion smoothing; see
+[Motion smoothing](#motion-smoothing-the-drivers-and-the-servers-job)), manufacturer `Oculus`, model `Miramar` for a Quest 2 (Link uses the code name) and the
 runtime's system name otherwise ("Meta Quest 3"); controllers are "Meta Quest 3 (Left
 Controller)" and so on, with the matching render model. Which controllers a hand holds comes
 from the OpenXR interaction profile: the app suggests its bindings for Touch, Touch Plus
@@ -354,6 +358,48 @@ Several frames arrived at once, overflowed the 4-frame queue to the decoder (eac
 waits for an IDR), and audio dropped out with them. With the lock: 89.4-90 pictures a second,
 no overflows, no audio underruns. Whether power-save is on had depended on what else on the
 headset held a lock, so streaming looked fine one day and broken the next.
+
+### Motion smoothing: the driver's and the server's job
+
+SteamVR's motion smoothing synthesizes frames only for headsets its own compositor drives. With
+a driver in direct mode it offers the setting and hands the user's choice to the driver
+(`VRCompositor_ReprojectionMotion_*` in `GetFrameTiming`'s flags); the rest was measured with
+SteamVR 2.19.7, the mock headset at 90 Hz and a test application with a set frame time:
+
+- **The setting** shows as not supported for a direct mode headset whose
+  `Prop_TrackingSystemName_String` is exactly `oculus`. Hence `Oculus`. A game that compares the
+  name case-sensitively would no longer take the headset for an Oculus; none is known so far.
+- **Pacing is not SteamVR's.** The throttle count the driver reports in `GetFrameTiming` is only
+  recorded: a 5 ms game went on at 90 fps. But SteamVR gives the game its next poses once
+  `PostPresent` returns, so the driver holds that (`hold_game`).
+- **A missed vsync brings no present.** The compositor presents once per game frame (63 a second
+  for a 15 ms game), so nothing asks for the frames in between. The driver's vsync thread sends
+  the game's last frame again for them (`fill_vsync`).
+
+`driver/src/smoothing.rs` decides: more than 9 of 45 vsyncs without a new picture put the game at
+half rate, and it gets its full rate back once its frames take less than 80% of a vsync interval
+for a second (up to 16 s if that turned out to be a mistake before). While it is held, the frame
+in between is sent a whole vsync early; a vsync missed otherwise is only known once it is there,
+and its frame goes out late. The 15 ms game ran at 45.0 fps with 90 fps streamed, half of them
+synthesized and none skipped; the 5 ms one kept its 90 fps.
+
+The server (`server/src/video/motion.rs`) recognises a repeated frame by its content number and
+synthesizes one with compute shaders, on any vendor's GPU:
+
+1. Each new game frame is kept as a luma pyramid, 768 pixels wide at most (0.15 ms).
+2. For a repeat, 8x8 blocks of the newer are searched in the older, from the smallest level up,
+   with the head's rotation between the two taken out: the headset reprojects rotation itself.
+   Blocks are compared over 12 pixels; over their own 8, thin bars were torn apart.
+3. A 3x3 vector median drops lone mismatches, and the motion is carried on to the missing
+   frame's time. Where it arrives twice the faster thing is in front; where nothing arrives,
+   background was revealed and takes the slowest motion nearby.
+4. The converter reads the game's picture shifted by that. SteamVR's own layer is not shifted.
+
+Convert and synthesis averaged 1.6 ms a frame on an RX 6800 (0.5 ms without). Against the frame
+the game would have rendered (`--smooth-selftest`), a moving object came to 31.7 dB where
+repeating the last frame gives 21.8, a pan to 36.4 (23.1); what is left is at the edges of
+objects and in the background they reveal. The shaders compile on a thread of their own: AMD's
+driver took 17 s for an earlier version of the search, which froze the stream.
 
 ## Error correction and adaptive bitrate
 

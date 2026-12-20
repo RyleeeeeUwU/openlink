@@ -1,0 +1,69 @@
+#version 450
+// Motion smoothing, step 5: carries the motion on by `ahead` of the interval between the two
+// game frames, and stores for each place in the new picture how far what is seen there has come
+// (so the converter reads the game's frame at uv - value).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 4) uniform sampler2DArray motion;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2DArray shift;
+
+layout(push_constant) uniform Push {
+    float ahead;
+} pc;
+
+// How far away a moving thing is looked for, in blocks.
+const int REACH = 6;
+
+vec2 moved(vec2 uv, int eye) {
+    return pc.ahead * textureLod(motion, vec3(uv, eye), 0.0).xy;
+}
+
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    ivec2 size = imageSize(shift).xy;
+    if (any(greaterThanEqual(p.xy, size))) {
+        return;
+    }
+    ivec2 grid = textureSize(motion, 0).xy;
+    vec2 cell = 1.0 / vec2(grid);
+    vec2 uv = (vec2(p.xy) + 0.5) / vec2(size);
+
+    // Where motion varies smoothly (head movement), a few steps find what arrives here.
+    vec2 found = moved(uv, p.z);
+    for (int i = 0; i < 4; i++) {
+        found = moved(uv - found, p.z);
+    }
+    bool settled = length((moved(uv - found, p.z) - found) / cell) < 0.1;
+
+    // Something that moves more than that and also arrives here is in front (it is nearer, or
+    // in the player's hand) and covers it. Where nothing arrives, background was revealed: it is
+    // filled with what moves least.
+    vec2 front = found;
+    float front_length = length(found / cell) + 0.5;
+    bool covered = false;
+    vec2 least = found;
+    ivec2 c = ivec2(floor(uv * vec2(grid)));
+    for (int y = -REACH; y <= REACH; y++) {
+        for (int x = -REACH; x <= REACH; x++) {
+            ivec2 b = clamp(c + ivec2(x, y), ivec2(0), grid - 1);
+            vec2 m = pc.ahead * texelFetch(motion, ivec3(b, p.z), 0).xy;
+            float len = length(m / cell);
+            if (max(abs(x), abs(y)) <= 2 && len < length(least / cell)) {
+                least = m;
+            }
+            if (len <= front_length) {
+                continue;
+            }
+            ivec2 from = clamp(ivec2(floor((uv - m) * vec2(grid))), ivec2(0), grid - 1);
+            vec2 there = pc.ahead * texelFetch(motion, ivec3(from, p.z), 0).xy;
+            if (length((there - m) / cell) < 0.25) {
+                front = there;
+                front_length = len;
+                covered = true;
+            }
+        }
+    }
+    vec2 result = covered ? front : settled ? found : least;
+    imageStore(shift, p, vec4(result, 0.0, 0.0));
+}
