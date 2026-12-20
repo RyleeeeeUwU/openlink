@@ -61,7 +61,7 @@ snaps back. That is the floppy-saber feel.
    to `TrackedDevicePoseUpdated` from the link thread the moment they arrive, not on the next
    `RunFrame`.
    SteamVR predicts to its vsync. From there to the photons (27-32 ms on a Quest 3 at 90 Hz over
-   USB) the driver carries the controllers itself, over 40% of the measured latency
+   USB) the driver carries the controllers itself, over 42% of the measured latency
    (`openlink-tracking`'s `SwingPredictor`). It moves the controller as a rigid body: a wrist
    flick turns it by 75 degrees or more within the prediction, and SteamVR's straight line
    takes the position off that arc. Following position and rotation each with its own
@@ -72,8 +72,16 @@ snaps back. That is the floppy-saber feel.
    at 70% it felt responsive on a headset but flew past the end of even small swings, too sloppy
    for Beat Saber. With braking believed in full, 25% kept the pivot still but barely
    overshot, and swung smaller than Oculus Link at the same refresh rate. 40%, with three
-   quarters of a speeding-up hand's acceleration believed, is about 5 ms closer to the hand
-   mid-swing in simulation (at 34 ms to the photons) and overshoots only slightly more.
+   quarters of a speeding-up hand's acceleration believed, gave the swings wanted but "all over
+   the place": where a swing stops the hand recoils at 8-11 Hz, and the prediction threw the
+   recoil forward, rocking the saber 20 degrees from frame to frame in the SteamVR mirror. The
+   acceleration is now fitted over 20 ms instead of 15 and believed only from 4 rad/s, which
+   leaves aiming and recoils alone, while braking is still found within 10 ms. In a simulation
+   with recoils (`swing/recoil.rs`) that cuts the frame-to-frame jitter by 12% for 0.5 ms of
+   lag, and the swing is drawn 3% smaller.
+   The horizon follows a new photon latency over a few seconds: on a tester's Quest 3 it jumped
+   between 34 and 45 ms every few seconds (the display stage taking one more vsync), which
+   changed the reach of a swing mid-play.
 4. **Stale data holds still.** If a sample is more than 100 ms old (a Wi-Fi stall), velocities
    are zeroed so SteamVR holds the pose instead of extrapolating it across the room.
 5. **Head error is fixed on the headset.** Each frame carries the pose SteamVR rendered it with.

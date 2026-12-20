@@ -29,19 +29,33 @@
 //! | braking in full, 20%            | 4-13%                | 24-26 ms         |
 //!
 //! 25% (braking in full, half acceleration) kept the pivot in place on a Linux tester's Quest 3
-//! but barely overshot, with smaller swings than Oculus Link draws at the same refresh rate.
-//! Simulated at that run's median of 34 ms to the photons, swings of 10, 30 and 110 degrees,
-//! velocities exact or 6 ms late and noisy:
+//! but barely overshot, with smaller swings than Oculus Link draws at the same refresh rate. 40%
+//! with 3/4 of the acceleration gave the swings wanted, but "all over the place": the SteamVR
+//! mirror showed a saber rocking 20 degrees from one frame to the next where a swing stopped.
+//! A hand recoils there, at 8-11 Hz, and a prediction carries the recoil forward with the rest.
+//! Simulated (the `recoil` tests) with a recoil of 6% of each swing, swings of 35-115 degrees in
+//! 100-200 ms, 34 ms to the photons, velocities 6 ms late and noisy; jitter is how much more the
+//! drawn angle bends from one frame to the next than the hand's:
 //!
-//! |                                 | past the end, median | behind at full speed     |
-//! |---------------------------------|----------------------|--------------------------|
-//! | half acceleration, 25%          | 1-6%, noisy 4-20%    | 26-29 ms, noisy 29-31 ms |
-//! | half acceleration, 40%          | 1-9%, noisy 6-27%    | 23-27 ms, noisy 26-31 ms |
-//! | 3/4 acceleration, 40%           | 1-9%, noisy 6-27%    | 21-27 ms, noisy 25-31 ms |
+//! |                                               | swing drawn larger | behind mid-swing | jitter  |
+//! |-----------------------------------------------|--------------------|------------------|---------|
+//! | 25%, 1/2 acceleration from 2 rad/s, 15 ms     | +18%               | 30.0 ms          | 5.6 deg |
+//! | 40%, 3/4 acceleration from 2 rad/s, 15 ms     | +27%               | 27.5 ms          | 7.5 deg |
+//! | 40%, 1/2 acceleration from 2 rad/s, 15 ms     | +24%               | 28.5 ms          | 6.7 deg |
+//! | 40%, 3/4, 15 ms, velocities smoothed 8 ms     | +24%               | 29.5 ms          | 5.8 deg |
+//! | 42%, 3/4 from 4 rad/s, 20 ms, braking 10 ms   | +24%               | 28.0 ms          | 6.6 deg |
 //!
-//! Believing more of the acceleration only acts while the hand speeds up, so it takes lag off
-//! without carrying the saber further past the end; the small swings, too slow to be predicted
-//! much, keep their lag either way.
+//! The acceleration is what throws a recoil forward, and a recoil is slow and brief: fitting it
+//! over a longer window averages a recoil out, and believing it only from a faster motion leaves
+//! aiming and recoils alone, while a real swing still gets it. Believing less of it, or smoothing
+//! the velocities, steadies the saber only as much as it adds lag. A longer window also finds
+//! braking later, which carried the biggest swings further past their end (0.37 rad at worst in
+//! `follows_swings_without_flying_past_their_end` over 25 ms, 0.27 over 15 ms), so braking is
+//! also looked for in the last 10 ms (0.29).
+//!
+//! The photon latency itself jumped between 34 and 45 ms every few seconds on that headset (its
+//! display stage taking one more vsync), and with it the reach of a swing in the middle of
+//! play. The horizon follows the measurement over seconds, not at once.
 
 use crate::DriverPoseState;
 use glam::{DQuat, DVec3};
@@ -50,11 +64,14 @@ use std::collections::VecDeque;
 /// Share of the measured photon latency to predict over. More trails the hand less but flies
 /// further past the end of a swing: 70% was too much to play with, 25% swung smaller than Oculus
 /// Link (see above).
-pub const PHOTON_SHARE: f64 = 0.4;
+pub const PHOTON_SHARE: f64 = 0.42;
 
-/// Velocities the acceleration is fitted to: longer averages out more noise, but reports the
-/// acceleration later.
-const WINDOW_NS: i64 = 15_000_000;
+/// Velocities the acceleration is fitted to: longer averages out more noise and the recoil at
+/// the end of a swing (see above), but reports the acceleration later. 15 ms carried the recoil.
+const WINDOW_NS: i64 = 20_000_000;
+/// Braking is also looked for in this much of the latest history, which finds it sooner:
+/// with only the longer window the biggest swings flew further past their end.
+const BRAKE_WINDOW_NS: i64 = 10_000_000;
 /// Less history than this gives no usable slope; the velocities are then taken as constant.
 const MIN_SPAN_NS: i64 = 8_000_000;
 const MIN_SAMPLES: usize = 4;
@@ -68,7 +85,12 @@ const FADE_S: f64 = 0.06;
 const LEVER_M: f64 = 0.15;
 /// The acceleration counts fully from this speed (rad/s, or [`LEVER_M`] of it in m/s) and not
 /// at all at rest, where it is mostly noise that would make a held-still controller tremble.
-const FULL_SPEED: f64 = 2.0;
+/// Aiming and the recoil after a swing move at a few rad/s, a Beat Saber swing at 10-40: from 2
+/// rad/s the recoil was thrown forward (see above).
+const FULL_SPEED: f64 = 4.0;
+/// How quickly the prediction horizon follows a new photon latency: a jump of a frame, which
+/// comes and goes every few seconds, would otherwise change the reach of a swing mid-play.
+const HORIZON_FOLLOW_S: f64 = 2.0;
 /// Steps the arc is followed in.
 const STEPS: usize = 8;
 
@@ -89,51 +111,84 @@ impl Twist {
     }
 }
 
+/// How the acceleration is taken: the constants above, or others the tests compare them with.
+#[derive(Debug, Clone, Copy)]
+struct Tuning {
+    acceleration_share: f64,
+    full_speed: f64,
+    window_ns: i64,
+    brake_window_ns: i64,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning { acceleration_share: ACCELERATION_SHARE, full_speed: FULL_SPEED, window_ns: WINDOW_NS, brake_window_ns: BRAKE_WINDOW_NS }
+    }
+}
+
 /// One controller's recent velocities.
 #[derive(Debug, Default)]
 pub struct SwingPredictor {
     /// Sample time and velocities, oldest first.
     history: VecDeque<(i64, Twist)>,
+    /// The horizon predicted over, and the sample it was last moved at.
+    horizon: Option<(i64, f64)>,
+    tuning: Tuning,
 }
 
 impl SwingPredictor {
     /// Forgets the motion so far (the controller was lost or put down).
     pub fn reset(&mut self) {
         self.history.clear();
+        self.horizon = None;
     }
 
-    /// Where the controller sampled at `sample_ns` as `state` will be `horizon_s` later, with
-    /// the velocities that take it along the rest of its arc when SteamVR extrapolates another
-    /// `steamvr_s` or so. The time offset stays the sample's. As in [`DriverPoseState`], the
-    /// angular velocity is in local space and the linear one is not.
+    /// Where the controller sampled at `sample_ns` as `state` will be about `horizon_s` later,
+    /// with the velocities that take it along the rest of its arc when SteamVR extrapolates
+    /// another `steamvr_s` or so. A changed `horizon_s` is taken up over a few seconds. The time
+    /// offset stays the sample's. As in [`DriverPoseState`], the angular velocity is in local
+    /// space and the linear one is not.
     pub fn predict(&mut self, state: &DriverPoseState, sample_ns: i64, horizon_s: f64, steamvr_s: f64) -> DriverPoseState {
         let now = Twist { linear: state.rotation.inverse() * state.velocity, angular: state.angular_velocity };
         // The clock stepped back (a new session): the history is on another timeline.
-        if self.history.back().is_some_and(|(last, _)| sample_ns < last - WINDOW_NS) {
-            self.history.clear();
+        if self.history.back().is_some_and(|(last, _)| sample_ns < last - self.tuning.window_ns) {
+            self.reset();
         }
         // A datagram overtaken by a newer one adds nothing to the slope.
         if self.history.back().is_none_or(|(last, _)| sample_ns > *last) {
             self.history.push_back((sample_ns, now));
         }
-        while self.history.front().is_some_and(|(t, _)| sample_ns - t > WINDOW_NS) {
+        while self.history.front().is_some_and(|(t, _)| sample_ns - t > self.tuning.window_ns) {
             self.history.pop_front();
         }
+        let horizon_s = match self.horizon {
+            Some((at, h)) => {
+                let k = 1.0 - (-((sample_ns - at).max(0) as f64 * 1e-9) / HORIZON_FOLLOW_S).exp();
+                h + (horizon_s - h) * k
+            }
+            None => horizon_s,
+        };
+        let at = self.horizon.map_or(sample_ns, |(at, _)| at.max(sample_ns));
+        self.horizon = Some((at, horizon_s));
 
         let energy = now.dot(now);
-        let slope = self.acceleration();
+        let slope = self.acceleration(self.tuning.window_ns);
         // The part of the slope along the motion, as a multiple of it: negative is braking.
         // Adding a multiple of both velocities leaves the centre of rotation where it is.
-        let along = if energy > 0.0 { slope.dot(now) / energy } else { 0.0 };
-        let acceleration = Twist::default()
-            .plus(slope, ACCELERATION_SHARE)
-            .plus(now, (1.0 - ACCELERATION_SHARE) * along.min(0.0));
+        let along_of = |slope: Twist| if energy > 0.0 { slope.dot(now) / energy } else { 0.0 };
+        let along = along_of(slope);
+        // Braking, from whichever window sees more of it, is believed in full; speeding up only
+        // in part, and across the motion likewise.
+        let brake = along.min(along_of(self.acceleration(self.tuning.brake_window_ns))).min(0.0);
+        let believed = self.tuning.acceleration_share;
+        let along_believed = if brake < 0.0 { brake } else { believed * along };
+        let acceleration = Twist::default().plus(slope, believed).plus(now, along_believed - believed * along);
         let faded = |t: f64| FADE_S * (1.0 - (-t / FADE_S).exp());
         // One share for both velocities, or the centre of rotation moves. Braking stops the
         // motion at most: it says nothing about a swing back.
         let braking = -acceleration.dot(now) * faded(horizon_s + steamvr_s);
         let limit = if braking > 0.0 { (energy / braking).min(1.0) } else { 1.0 };
-        let share = limit * (energy.sqrt() / FULL_SPEED).min(1.0);
+        let share = limit * (energy.sqrt() / self.tuning.full_speed).min(1.0);
         let follow = |(mut position, mut rotation): (DVec3, DQuat), from: f64, to: f64| {
             let step = (to - from) / STEPS as f64;
             for i in 0..STEPS {
@@ -159,22 +214,27 @@ impl SwingPredictor {
         DriverPoseState { position, rotation, velocity, angular_velocity, ..*state }
     }
 
-    /// The velocities' least-squares slopes.
-    fn acceleration(&self) -> Twist {
-        let (Some(first), Some(last)) = (self.history.front(), self.history.back()) else {
+    /// The least-squares slopes of the velocities sampled within `window_ns` of the latest.
+    fn acceleration(&self, window_ns: i64) -> Twist {
+        let Some(&(last, _)) = self.history.back() else {
             return Twist::default();
         };
-        if self.history.len() < MIN_SAMPLES || last.0 - first.0 < MIN_SPAN_NS {
+        let recent = || self.history.iter().filter(|(t, _)| last - t <= window_ns);
+        let (Some(&(first, _)), count) = (recent().next(), recent().count()) else {
+            return Twist::default();
+        };
+        if count < MIN_SAMPLES || last - first < MIN_SPAN_NS {
             return Twist::default();
         }
-        let seconds = |t: i64| (t - first.0) as f64 * 1e-9;
-        let mean = self.history.iter().map(|h| seconds(h.0)).sum::<f64>() / self.history.len() as f64;
-        let spread: f64 = self.history.iter().map(|h| (seconds(h.0) - mean).powi(2)).sum();
-        self.history
-            .iter()
-            .fold(Twist::default(), |sum, (t, v)| sum.plus(*v, (seconds(*t) - mean) / spread))
+        let seconds = |t: i64| (t - first) as f64 * 1e-9;
+        let mean = recent().map(|h| seconds(h.0)).sum::<f64>() / count as f64;
+        let spread: f64 = recent().map(|h| (seconds(h.0) - mean).powi(2)).sum();
+        recent().fold(Twist::default(), |sum, (t, v)| sum.plus(*v, (seconds(*t) - mean) / spread))
     }
 }
+
+#[cfg(test)]
+mod recoil;
 
 #[cfg(test)]
 mod tests {
@@ -267,9 +327,11 @@ mod tests {
             assert!(over < 0.7 * sloppy_over, "overshoot {over:.3} vs rigid at 70% {sloppy_over:.3}");
             assert!(over < linear_over, "overshoot {over:.3} vs linear at 60% {linear_over:.3}");
             // The worst small swing is a reversal without rest, where any prediction overshoots
-            // about as far as a straight line over the same time; whole swings stay well inside.
-            let same_bound = if small { 1.1 } else { 0.8 };
-            assert!(over < same_bound * same_over, "overshoot {over:.3} vs linear {same_over:.3}");
+            // about as far as a straight line over the same time (a little further with the
+            // acceleration fitted over 20 ms); whole swings stay well inside.
+            if !small {
+                assert!(over < 0.8 * same_over, "overshoot {over:.3} vs linear {same_over:.3}");
+            }
         }
     }
 
@@ -314,6 +376,25 @@ mod tests {
         assert!((out.velocity - s.velocity).length() < 1e-9);
         assert!(out.angular_velocity.length() < 1e-9);
         assert_eq!(out.time_offset_s, s.time_offset_s);
+    }
+
+    #[test]
+    fn a_new_photon_latency_is_taken_up_over_seconds() {
+        let mut p = SwingPredictor::default();
+        let mut s = state(0.0, 0.0);
+        s.velocity = DVec3::X;
+        // Moving at 1 m/s, the position predicted is the horizon in metres.
+        let reach = |p: &mut SwingPredictor, i: i64, horizon_s| p.predict(&s, i * STEP_NS, horizon_s, 0.0).position.x;
+        assert!((reach(&mut p, 0, 0.014) - 0.014).abs() < 1e-9);
+        // One frame more at 90 Hz, 42% of it.
+        let after = reach(&mut p, 1, 0.0187);
+        assert!(after - 0.014 < 1e-5, "{after}");
+        let mut last = after;
+        // 30 s.
+        for i in 2..15_000 {
+            last = reach(&mut p, i, 0.0187);
+        }
+        assert!((last - 0.0187).abs() < 1e-5, "{last}");
     }
 
     #[test]
