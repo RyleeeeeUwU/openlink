@@ -34,6 +34,16 @@ openlink-quest.apk with SideQuest, the Meta Quest Developer Hub, or:
     adb install -r openlink-quest.apk
 It appears in the headset's library under "Unknown sources". Allow the microphone when asked.
 
+Troubleshooting
+---------------
+USB cable mode disconnects often:
+1. Connect the Quest in USB cable mode and make sure the audio and video are coming through.
+2. Open NetworkManager's connection settings and find the wired connection for the Quest
+   (it should report a speed of 3.75 Gbit/s).
+3. Set IPv4 to "Disabled".
+4. Set IPv6 to "Link-Local" and enable "IPv6 is required for this connection".
+5. Right-click the wired connection, disconnect it, then connect it again.
+
 Reporting a problem
 -------------------
 In the desktop app, press "Gather logs", make the problem happen, then press "Stop
