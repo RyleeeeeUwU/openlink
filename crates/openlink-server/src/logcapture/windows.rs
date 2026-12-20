@@ -22,6 +22,10 @@ fn steam_root() -> Option<PathBuf> {
         .find(|p| p.is_dir())
 }
 
+pub fn steam_roots() -> Vec<PathBuf> {
+    steam_root().into_iter().collect()
+}
+
 fn no_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;

@@ -16,8 +16,9 @@ Needs
 On the PC, once
 ---------------
 1. Unpack this folder where it can stay: SteamVR loads the driver from inside it.
-2. Close SteamVR, then run:   ./install-driver.sh
-   If you move the folder later, run it again. To remove: ./install-driver.sh --remove
+2. Close SteamVR, start ./openlink and press "Install" next to the driver on its Setup page
+   (older ones are removed), or run:   ./install-driver.sh
+   If you move the folder later, do it again. To remove: ./install-driver.sh --remove
 
 Every time
 ----------
@@ -35,15 +36,15 @@ It appears in the headset's library under "Unknown sources". Allow the microphon
 
 Reporting a problem
 -------------------
-In the desktop app, press "Gather logs", make the problem happen, then press "Stop gathering
-logs". It packs everything we need into Downloads/openlink-logs-<date>.zip. Send us that file
+In the desktop app, press "Gather logs", make the problem happen, then press "Stop
+gathering". It packs everything we need into Downloads/openlink-logs-<date>.zip. Send us that file
 with a few words on what happened. It can contain your user, computer and network names and
 your Steam account name, so send it to the OpenLink developers only.
 
 Notes
 -----
 - The desktop app, the driver and the headset app must come from the same release: after
-  updating, run ./install-driver.sh again and reinstall the APK.
+  updating, install the driver again (Setup page or ./install-driver.sh) and reinstall the APK.
 - Laptops with two GPUs: if SteamVR's dashboard is invisible, the desktop app says how to
   start Steam on the right GPU.
 - Built on Arch Linux; it needs a recent glibc (see the version note in VERSION.txt).

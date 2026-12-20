@@ -25,7 +25,7 @@ mod pipewire;
 mod windows;
 
 #[cfg(windows)]
-pub use windows::missing_devices;
+pub use windows::check_devices;
 
 use crate::config::Settings;
 use crate::session::HeadsetLink;

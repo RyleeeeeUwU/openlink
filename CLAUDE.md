@@ -81,6 +81,10 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   changes apply on the next headset connection). `session.rs` runs the headset and driver
   threads; `HeadsetLink` is the handle the video and audio services use to reach the headset
   over the session's own socket.
+- **GUI** (`server/src/gui/`): `mod.rs` is the window, navigation and save bar, `pages.rs` Home and
+  Setup, `settings.rs` the settings pages, `widgets.rs` the building blocks (use `notice` for
+  warnings: text in backticks becomes a copyable command). `setup.rs` checks what is installed and
+  installs the driver; test it with `VR_PATHREG_OVERRIDE` naming a copy of `openvrpaths.vrpath`.
 - **Protocol crate** (`openlink-protocol`) is shared by all three. Control messages are
   `[MAGIC][PROTOCOL_VERSION][postcard]`; video (`OLVD`) and audio (`OLAU`) have their own
   datagram framing on the same headset socket, so receivers check `video::is_video` /

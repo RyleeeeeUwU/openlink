@@ -40,8 +40,8 @@ headset-side rows only differ where the PC side does.
 | SteamVR dashboard | ✅ Done | ✅ Done (laptops: Steam on the streaming GPU) |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
 | High performance | ✅ High encoding performance | ✅ Unbelievable encoding performance |
-| Guided GUI setup | 📋 Planned | 📋 Planned |
-| Better GUI | 🟡 Compact status, settings and a statistics window; settings layout still needs work | 🟡 Compact status, settings and a statistics window; settings layout still needs work |
+| Guided GUI setup | 🟡 Setup page checks and installs what the PC needs; pairing the headset is not guided yet | 🟡 Same, not yet tried on Linux |
+| Better GUI | ✅ Done | ❔ Untested (same code) |
 | Quest GUI | 📋 Planned | 📋 Planned |
 | AMD GPU support | ✅ Done | ✅ Done |
 | NVIDIA GPU support | ✅ Done | ✅ Done |
@@ -78,12 +78,15 @@ What the rows mean:
   packets thrown away at random, 85% of frames needed rebuilding and 6 in 3400 could not be.
   Adaptive bitrate backs off while the network loses or delays video and returns to the bitrate
   setting once it is clean, without a keyframe.
-- **Guided GUI setup:** install the driver from the desktop app instead of
-  `scripts/install-driver.sh` (`.ps1` on Windows), and walk through pairing the headset.
+- **Guided GUI setup:** the desktop app's Setup page shows whether SteamVR, the OpenLink driver
+  and (on Windows) Steam's streaming audio devices are installed and working, and installs what
+  is missing. Its driver button registers the driver that came with the app and removes every
+  older OpenLink driver from SteamVR (their files stay). It also says when SteamVR turned the
+  driver off after a crash. Walking through pairing the headset is still to come.
 - **Better GUI:** the `openlink` window shows the driver, the headset and how it is connected,
-  its battery, the stream and its latency, holds the video, audio and connection settings and
-  has level meters for the headset's audio. Details moved to the statistics window; the settings
-  still need a clearer layout.
+  its battery, the stream and its latency, and what to do next. Warnings say what to do and have
+  a Copy button, as does any command in them. Video, audio (with level meters) and connection
+  settings have a page each; details are in the statistics window.
 - **Quest GUI:** the app connects on its own (LAN discovery) but shows nothing in the headset
   before the stream starts: no status, pairing or settings screen.
 - **GPU support:** any GPU whose driver has Vulkan Video H.265 encode should work. AMD is
@@ -155,8 +158,8 @@ where the folder is unpacked, and a README for testers (`scripts/release/`); no 
 
 ## Reporting a problem
 
-Press **Gather logs** in the desktop app's status bar, make the problem happen, then press
-**Stop gathering logs**. Everything from in between is packed into
+Press **Gather logs** in the desktop app, make the problem happen, then press
+**Stop gathering**. Everything from in between is packed into
 `Downloads/openlink-logs-<date>.zip`: OpenLink's log (at debug level), its status once a
 second, SteamVR's and Steam's logs, the headset's log (sent over the stream; no developer mode
 needed, and with `adb` the whole headset's log too), crash dumps, system logs, and a description
@@ -328,12 +331,12 @@ machine is signed with that machine's debug key and must be uninstalled first
 
 Audio differs from Linux because Windows cannot create audio devices without a signed kernel
 driver. OpenLink uses the two virtual devices Steam ships for Remote Play instead: if the
-desktop app's Audio section says they are missing, press **Install** (Windows asks for
+desktop app's Setup page says they are missing, press **Install** (Windows asks for
 administrator rights once). While SteamVR runs it makes **Steam Streaming Speakers** the default
 output, which the app streams to the headset, and **Microphone (Steam Streaming Microphone)** the
 default microphone, which carries the headset's; SteamVR's Audio settings can change either, and
 Windows' own defaults come back when SteamVR exits. Restart SteamVR after installing them. The
-"Microphone plays into" setting can name another output device instead, such as a virtual audio
+"Microphone output device" setting can name another output device instead, such as a virtual audio
 cable's ("CABLE Input" for [VB-CABLE](https://vb-audio.com/Cable/)).
 
 ## License

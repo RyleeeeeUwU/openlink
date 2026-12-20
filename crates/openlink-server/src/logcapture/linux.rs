@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 /// Steam's root folders: native and Flatpak; the usual symlinks resolved, so one install is
 /// not gathered twice.
-fn steam_roots() -> Vec<PathBuf> {
+pub fn steam_roots() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else { return Vec::new() };
     let mut roots: Vec<PathBuf> = Vec::new();
     for p in [

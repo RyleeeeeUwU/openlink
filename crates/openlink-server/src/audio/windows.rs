@@ -28,7 +28,7 @@ use super::install;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
     WAVE_FORMAT_PCM,
 };
@@ -392,8 +392,10 @@ fn microphone_output(enumerator: &IMMDeviceEnumerator, setting: &str) -> WinResu
 }
 
 /// For the GUI: the headset audio devices ([`install`]) that are missing, by name; empty when
-/// all are there. Runs on a thread of its own, where COM can be set up freely.
-pub fn missing_devices() -> Result<Vec<&'static str>, String> {
+/// all are there and their outputs open. Being listed is not enough: a device whose driver is
+/// broken can be active and still refuse every stream. Runs on a thread of its own, where COM can
+/// be set up freely.
+pub fn check_devices() -> Result<Vec<&'static str>, String> {
     std::thread::spawn(|| {
         // SAFETY: COM for this short-lived thread; the objects stay on it.
         let enumerator: IMMDeviceEnumerator = unsafe {
@@ -410,11 +412,34 @@ pub fn missing_devices() -> Result<Vec<&'static str>, String> {
             if found.is_none() && !missing.contains(&name) {
                 missing.push(name);
             }
+            if let (true, Some((device, _))) = (flow == eRender, found) {
+                test_output(&device).map_err(|e| format!("{name} is installed but does not open: {e}"))?;
+            }
         }
         Ok(missing)
     })
     .join()
     .unwrap_or_else(|_| Err("audio device check panicked".into()))
+}
+
+/// Opens a playback stream on `device` without starting it. A device someone uses exclusively
+/// works.
+fn test_output(device: &IMMDevice) -> WinResult<()> {
+    // SAFETY: plain WASAPI calls; the format outlives the call.
+    unsafe {
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        match client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            BUFFER_HNS,
+            0,
+            &format(SPEAKER_CHANNELS),
+            None,
+        ) {
+            Err(e) if e.code() == AUDCLNT_E_DEVICE_IN_USE => Ok(()),
+            r => r,
+        }
+    }
 }
 
 /// The level control of Steam Streaming Microphone's recording side.

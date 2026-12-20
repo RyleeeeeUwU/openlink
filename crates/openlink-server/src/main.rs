@@ -24,6 +24,7 @@ mod hotspot;
 mod logbuf;
 mod logcapture;
 mod session;
+mod setup;
 mod stats;
 mod stats_window;
 #[cfg(target_os = "linux")]
@@ -78,8 +79,11 @@ fn main() {
     let session = match Session::start(status.clone(), settings.clone()) {
         Ok(s) => Some(s),
         Err(e) => {
-            let msg =
-                format!("cannot open network ports: {e} (is another OpenLink instance running?)");
+            let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
+                format!("OpenLink is probably already running: its network ports are in use. Close the other one and start this again. ({e})")
+            } else {
+                format!("Cannot open the network ports: {e}")
+            };
             log::error!("{msg}");
             status.lock().unwrap().last_error = Some(msg);
             None

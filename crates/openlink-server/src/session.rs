@@ -49,6 +49,8 @@ const MIC_MARGIN_MS: u32 = 40;
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     pub driver_connected: bool,
+    /// A driver of another version runs in SteamVR: its protocol version. We cannot talk to it.
+    pub driver_mismatch: Option<u16>,
     pub headset: Option<HeadsetStatus>,
     pub last_error: Option<String>,
     pub audio: AudioStatus,
@@ -953,10 +955,15 @@ fn disconnect(shared: &Shared, driver_sock: &UdpSocket, clock: &mut ClockSync) {
 fn driver_loop(shared: &Shared, sock: UdpSocket, headset_sock: UdpSocket) {
     let mut buf = [0u8; 2048];
     let mut last_heartbeat: Option<Instant> = None;
+    let mut mismatch: Option<(Instant, u16)> = None;
 
     while !shared.stop.load(Ordering::Acquire) {
         let alive = last_heartbeat.is_some_and(|t| t.elapsed() < DRIVER_TIMEOUT);
-        shared.status.lock().unwrap().driver_connected = alive;
+        {
+            let mut st = shared.status.lock().unwrap();
+            st.driver_connected = alive;
+            st.driver_mismatch = mismatch.filter(|(t, _)| t.elapsed() < DRIVER_TIMEOUT).map(|(_, peer)| peer);
+        }
 
         let msg = match sock.recv_from(&mut buf) {
             Ok((n, from)) if from.ip().is_loopback() => proto::decode::<FromDriver>(&buf[..n]),
@@ -1004,6 +1011,12 @@ fn driver_loop(shared: &Shared, sock: UdpSocket, headset_sock: UdpSocket) {
                 if let Some(addr) = *shared.headset_addr.lock().unwrap() {
                     let _ = headset_sock.send_to(&proto::encode(&ServerMessage::Haptics(h)), addr);
                 }
+            }
+            Err(proto::DecodeError::Version { peer }) => {
+                if mismatch.is_none_or(|(_, p)| p != peer) {
+                    log::warn!("SteamVR runs an OpenLink driver of another version (protocol {peer}, ours {})", proto::PROTOCOL_VERSION);
+                }
+                mismatch = Some((Instant::now(), peer));
             }
             Err(e) => log::debug!("bad driver datagram: {e}"),
         }

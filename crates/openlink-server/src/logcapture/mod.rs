@@ -46,6 +46,9 @@ mod platform {
     pub fn settings_files() -> Vec<(PathBuf, &'static str)> {
         Vec::new()
     }
+    pub fn steam_roots() -> Vec<PathBuf> {
+        Vec::new()
+    }
     pub fn openvr_paths() -> Option<PathBuf> {
         None
     }
@@ -484,7 +487,7 @@ impl Running {
         }
 
         // Which drivers SteamVR loads, from where, and how fresh OpenLink's is.
-        if let Some(vrpaths) = platform::openvr_paths() {
+        if let Some(vrpaths) = openvr_paths() {
             let _ = fs::copy(&vrpaths, out.join("openvrpaths.vrpath"));
             let mut text = String::new();
             let json: serde_json::Value =
@@ -926,6 +929,21 @@ fn utc_iso(secs: u64) -> String {
 /// Seconds since the Unix epoch.
 fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Steam's folders on this PC, the main one first.
+pub fn steam_roots() -> Vec<PathBuf> {
+    platform::steam_roots()
+}
+
+/// `openvrpaths.vrpath`, where SteamVR notes its folders and the external drivers. OpenVR lets
+/// `VR_PATHREG_OVERRIDE` name another file, and so do we: it makes installing testable without
+/// touching the real one.
+pub fn openvr_paths() -> Option<PathBuf> {
+    match std::env::var_os("VR_PATHREG_OVERRIDE") {
+        Some(p) => Some(PathBuf::from(p)).filter(|p| p.is_file()),
+        None => platform::openvr_paths(),
+    }
 }
 
 /// Opens the folder holding `path` in the file manager, with `path` selected where it can.

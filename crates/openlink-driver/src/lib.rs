@@ -24,6 +24,11 @@ mod stats;
 #[cfg(any(target_os = "linux", windows))]
 mod video;
 
+/// What this library was built from (`build.rs`). The desktop app looks for it in the file
+/// (`server/src/setup.rs`) to tell whether SteamVR has the driver that fits it.
+#[used]
+static BUILD_MARK: &str = concat!("openlink-driver-build:", env!("OPENLINK_DRIVER_BUILD"), ";");
+
 use devices::{controller_serial, Controller, Hmd, HMD_SERIAL};
 use host::{host, Host, VrLogger};
 use openlink_protocol::{FromDriver, Hand, HapticPulse};
@@ -91,7 +96,7 @@ unsafe extern "C" fn provider_init(
             Err(e) => return e,
         };
         let _ = log::set_logger(&VrLogger).map(|()| log::set_max_level(log::LevelFilter::Info));
-        log::info!("OpenLink driver {} initialising", env!("CARGO_PKG_VERSION"));
+        log::info!("OpenLink driver {} initialising ({BUILD_MARK})", env!("CARGO_PKG_VERSION"));
         shared();
 
         // Device objects must outlive the driver; SteamVR keeps raw pointers to them.

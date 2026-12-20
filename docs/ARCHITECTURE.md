@@ -394,6 +394,27 @@ slowly): 10% plus three times the loss, at most 40%, since losses come in bursts
 150 Mbit/s setting: 85% of frames lost a datagram and were rebuilt, 6 of 3400 could not be,
 and the bitrate settled between 75 and 120 Mbit/s.
 
+## Setup checks
+
+The desktop app's Setup page (`server/src/setup.rs`) looks every few seconds at what has to be
+installed on the PC:
+
+- **SteamVR**: the folder `openvrpaths.vrpath` names, else any Steam library, and only if its
+  `vrpathreg` is there: the registration outlives an uninstall.
+- **The driver**: the folders in `external_drivers` whose manifest is OpenLink's (or, for a folder
+  that is gone, whose name is). It is compared with the driver that came with the app by a hash of the
+  sources each was built from (`driver/build.rs`), since the version number does not change between
+  beta builds and the same sources do not always give the same bytes. Installing registers the app's own driver (`driver/openlink` beside it in
+  an archive; in a source tree `dist/openlink`, put together from the release build as
+  `scripts/install-driver` does) and unregisters every other copy, because SteamVR loads only one
+  of several and not necessarily the right one. It refuses while `vrserver` runs. `steamvr.vrsettings`
+  tells whether SteamVR blocked the driver after a crash. While SteamVR runs, a driver of another
+  `PROTOCOL_VERSION` shows by its heartbeats (`Status::driver_mismatch`).
+- **Audio** (Windows): Steam's devices are listed *and* a playback stream opens on each output.
+
+`VR_PATHREG_OVERRIDE` (OpenVR's own variable) points all of it at another `openvrpaths.vrpath`,
+to try installing without touching the real one.
+
 ## Statistics
 
 The desktop app's statistics window (`server/src/stats_window.rs`) shows each stage of the
