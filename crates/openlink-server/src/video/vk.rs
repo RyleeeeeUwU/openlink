@@ -345,10 +345,16 @@ impl Context {
 
     /// Allocates and binds memory for `image`.
     pub fn bind_image_memory(&self, image: vk::Image, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory> {
+        self.bind_image_memory_padded(image, want, 0)
+    }
+
+    /// [`Self::bind_image_memory`] with `padding` more bytes allocated after the image, for
+    /// hardware that reads past the end of it.
+    pub fn bind_image_memory_padded(&self, image: vk::Image, want: vk::MemoryPropertyFlags, padding: u64) -> Result<vk::DeviceMemory> {
         // SAFETY: valid image.
         let req = unsafe { self.device.get_image_memory_requirements(image) };
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no memory type for image")?;
-        let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+        let info = vk::MemoryAllocateInfo::default().allocation_size(req.size + padding).memory_type_index(ty);
         // SAFETY: valid allocation info; image unbound.
         unsafe {
             let mem = check(self.device.allocate_memory(&info, None), "vkAllocateMemory")?;

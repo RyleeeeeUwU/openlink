@@ -323,6 +323,13 @@ and source did the same frame in under 9 ms. The differences, also in `encode::Q
   reset submitted on its own, as on RADV. It requires the H.265 rate control layer struct
   chained to every layer, even with no QP limits (optional in the spec): without it CBR fails
   with `VK_ERROR_INITIALIZATION_FAILED` at `vkEndCommandBuffer`. It is chained everywhere.
+- Its encoder reads up to 512 bytes past the end of the quantization delta map (see foveated
+  encoding below), though the driver asks for no more memory than the map takes. Where the map
+  ended within 256 bytes of a page boundary with nothing mapped after it, the first frame at that
+  size took the GPU device down (Linux 620.85, RTX 4060), at 36 of the 357 positions of the
+  center resolution and foveation sliders. A tester's app on Windows (RTX 3070) ended as it
+  switched to one of them, a 100% center with a 30% band: most likely the same. The map's memory
+  is allocated 64 KiB larger (`QP_MAP_PADDING`), after which all 357 encode.
 
 The GPU itself was not the limit: during the slow encodes it ran at its full video clock
 (P3, 1755 MHz), on the discrete GPU, with the encoder busy most of each frame.
@@ -361,6 +368,15 @@ logs it and encodes at uniform quality. The parameters ride in every frame's
 `FrameInfo`, so a picture is always unwarped with what it was warped with; changing the band size
 changes the coded size, so the server rebuilds its encoder (the first frame is an IDR) and the
 headset its decoder, but SteamVR's render size does not depend on it, so SteamVR keeps running.
+
+**Largest picture.** The highest settings ask for more than the headset can decode: 150% center
+with an 85% band is 8660x4678 for both eyes, and a Quest 3's decoder takes at most 8192 pixels a
+side and 138,240 16x16 blocks (8192x4320). It refused to start and the picture stayed gone, while
+the server, which only knew its encoder's 8192x8192, shrank its own side without telling the
+headset. `StreamSize` (protocol crate) now works the size out in one place for the encoder, the
+decoder and the settings page: it lowers the center resolution to the first whole percent that
+can be decoded, and works the foveation out again for it, so the band stays on whole pixels.
+The page says when it does. The limits are the Quest 3's, applied to every headset.
 
 **Wi-Fi power-save.** The Quest app holds a `WIFI_MODE_FULL_LOW_LATENCY` Wi-Fi lock
 (`quest/src/wifi.rs`). Without one the headset's radio may sleep between beacons, and the
@@ -509,7 +525,10 @@ repeats stop. With `adb` and a headset on USB debugging, the whole device's `log
 `dumpsys` output are added. On stop: SteamVR's logs whole (they start over with each SteamVR
 run, and how it started matters), Steam's from where they stood (they only grow), the journal
 or event logs over the same time, settings, and a description of the machine from whatever
-tools it has (missing ones are skipped). Closing the window mid-capture still packs it.
+tools it has (missing ones are skipped). On Windows also the last week's crashes of OpenLink and
+SteamVR and the graphics drivers' errors from the event log: testers start gathering after a
+crash, and OpenLink's own log of it ended with the process. Closing the window mid-capture still
+packs it.
 
 ## Audio
 

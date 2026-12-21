@@ -325,10 +325,16 @@ impl HeadsetInfo {
     /// pixel over ~1.5 panel pixels: text came out soft however SteamVR supersampled, and no
     /// filter on either end (Lanczos-2 on the PC, Catmull-Rom on the Quest, sharpening) made a
     /// visible difference. The decoded stream itself was crisp.
+    ///
+    /// This is the size asked for; what is streamed is [`stream_size`](Self::stream_size),
+    /// which keeps it within what can be decoded.
     pub fn encoded_size(&self, percent: u32) -> (u32, u32) {
-        let (w, h) = self.render_size();
-        let scale = |v: u32| ((((v as u64 * percent as u64 + 50) / 100) as u32) & !1).max(2);
-        (scale(w), scale(h))
+        scale_size(self.render_size(), percent)
+    }
+
+    /// The picture to stream to this headset at these settings (see [`StreamSize::new`]).
+    pub fn stream_size(&self, center_percent: u32, band_percent: u32) -> StreamSize {
+        StreamSize::new(self.render_size(), &self.fov, center_percent, band_percent)
     }
 
     /// Pixels per degree at the center of the view, as Meta publishes them per model.
@@ -391,6 +397,69 @@ impl HeadsetInfo {
         let (sx, sy) = self.lens_scale();
         let scale = |v: u32, s: f32| (((v as f32 * s).round() as u32) & !1).max(2);
         (scale(pw, sx), scale(ph, sy))
+    }
+}
+
+/// `percent` of a per-eye size, even and at least 2.
+fn scale_size((w, h): (u32, u32), percent: u32) -> (u32, u32) {
+    let scale = |v: u32| ((((v as u64 * percent as u64 + 50) / 100) as u32) & !1).max(2);
+    (scale(w), scale(h))
+}
+
+/// Longest side of a coded picture (both eyes side by side) that can be streamed: what a Quest
+/// 3's H.265 decoder takes, and NVIDIA's encoder.
+pub const MAX_CODED_SIDE: u32 = 8192;
+/// Most 16x16 blocks in a coded picture: the Quest 3 decoder's `block-count-range` (its
+/// `media-codecs` dump), which is 8192x4320. Within 8192x8192 it is this limit that is met
+/// first.
+pub const MAX_CODED_BLOCKS: u32 = 138_240;
+/// Encoders round the picture up to whole coding blocks or to their own granularity (NVIDIA:
+/// 32x32), and it is the rounded picture the decoder has to take. 64 is H.265's largest block.
+const CODED_ALIGN: u32 = 64;
+
+/// Whether two eyes of this coded size, side by side, are a picture the headset can decode.
+fn decodable((eye_width, eye_height): (u32, u32)) -> bool {
+    let (w, h) = ((2 * eye_width).next_multiple_of(CODED_ALIGN), eye_height.next_multiple_of(CODED_ALIGN));
+    w <= MAX_CODED_SIDE && h <= MAX_CODED_SIDE && (w / 16) * (h / 16) <= MAX_CODED_BLOCKS
+}
+
+/// The picture a pair of resolution settings gives, the one place that works it out: the
+/// server's encoder, the headset's decoder and the settings page must all agree on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSize {
+    /// The center resolution used: the setting, or less where that could not be decoded.
+    pub center_percent: u32,
+    /// Per-eye size the picture is shown at.
+    pub eye: (u32, u32),
+    pub foveation: Option<foveation::Foveation>,
+}
+
+impl StreamSize {
+    /// `center_percent` of `render_size` ([`HeadsetInfo::render_size`]) with `band_percent` of
+    /// each axis kept at full resolution (100: no foveation).
+    ///
+    /// The highest settings ask for more than a headset can decode (150% with an 85% band on a
+    /// Quest 3: 8660x4678). Its decoder then refuses to start, and the picture is gone until
+    /// the setting is lowered. So the center resolution is lowered, a percent at a time, to the
+    /// first that can be decoded. It is the full-resolution size that shrinks, with the
+    /// foveation worked out again for it, because shrinking the squeezed picture instead would
+    /// take the band off whole pixels and blur it (see [`foveation`]).
+    pub fn new(render_size: (u32, u32), fov: &[Fov; 2], center_percent: u32, band_percent: u32) -> Self {
+        let fraction = band_percent.clamp(20, 100) as f32 / 100.0;
+        let at = |center_percent: u32| {
+            let eye = scale_size(render_size, center_percent);
+            Self { center_percent, eye, foveation: foveation::Foveation::new(fraction, fov, eye) }
+        };
+        let mut size = at(center_percent.clamp(25, 200));
+        while !decodable(size.coded_eye_size()) && size.center_percent > 1 {
+            size = at(size.center_percent - 1);
+        }
+        size
+    }
+
+    /// Per-eye size of the encoded picture.
+    pub fn coded_eye_size(&self) -> (u32, u32) {
+        self.foveation.map_or(self.eye, |f| f.coded_eye_size())
     }
 }
 
@@ -749,6 +818,68 @@ mod tests {
         }
         // Unknown lens: the recommended size, as it is.
         assert_eq!(info("Unknown HMD").encoded_size(100), (1680, 1760));
+    }
+
+    /// Quest 3, as its runtime reports it.
+    fn quest3() -> HeadsetInfo {
+        let left = Fov { angle_left: -0.942_477_76, angle_right: 0.698_131_7, angle_up: 0.767_944_9, angle_down: -0.959_931_1 };
+        HeadsetInfo {
+            model: "Meta Quest 3".into(),
+            serial: String::new(),
+            eye_width: 1680,
+            eye_height: 1760,
+            refresh_rates: vec![90.0],
+            current_refresh_rate: 90.0,
+            ipd_m: 0.063,
+            fov: [left, Fov { angle_left: -left.angle_right, angle_right: -left.angle_left, ..left }],
+            decoders: vec![Codec::H265],
+        }
+    }
+
+    #[test]
+    fn every_setting_gives_a_decodable_picture() {
+        let info = quest3();
+        for center in (50..=150).step_by(5) {
+            for band in (20..=100).step_by(5) {
+                let s = info.stream_size(center, band);
+                let (w, h) = s.coded_eye_size();
+                // The rounding of every encoder in use: 16 to 64 pixels.
+                for align in [16, 32, 64] {
+                    let (w, h) = ((2 * w).next_multiple_of(align), h.next_multiple_of(align));
+                    assert!(w <= 8192 && h <= 8192 && w * h <= 8192 * 4320, "{center}% {band}%: {w}x{h}");
+                }
+                // The band is still exact: the picture was not shrunk after it was squeezed.
+                assert_eq!(s.eye, info.encoded_size(s.center_percent), "{center}% {band}%");
+                assert!(s.foveation.is_none_or(|f| (f.full[0], f.full[1]) == s.eye), "{center}% {band}%");
+                assert!(s.center_percent <= center);
+                // Lowered no further than needed.
+                assert!(s.center_percent == center || info.stream_size(s.center_percent + 1, band) == s, "{center}% {band}%");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_that_fit_are_used_as_they_are() {
+        let info = quest3();
+        for (center, band) in [(100, 25), (100, 100), (150, 25), (150, 50), (50, 20)] {
+            let s = info.stream_size(center, band);
+            assert_eq!((s.center_percent, s.eye), (center, info.encoded_size(center)), "{center}% {band}%");
+        }
+    }
+
+    #[test]
+    fn a_picture_too_large_to_decode_is_lowered() {
+        // A tester's stream went dark at this setting: 4330x4678 coded per eye.
+        let info = quest3();
+        let full = info.encoded_size(150);
+        let asked = foveation::Foveation::new(0.85, &info.fov, full).unwrap().coded_eye_size();
+        assert_eq!(asked, (4330, 4678));
+        assert!(!decodable(asked));
+        let s = info.stream_size(150, 85);
+        assert!((130..150).contains(&s.center_percent), "{s:?}");
+        // Within 8192x8192 the decoder's block count still counts.
+        assert!(!decodable((4096, 4424)));
+        assert!(decodable((4096, 4288)));
     }
 
     #[test]

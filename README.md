@@ -147,7 +147,9 @@ buttons, haptics, the SteamVR dashboard and overlays, and foveated encoding. Ste
 is the panel enlarged for the lens, like a native headset's (Quest 3: 3172×3428 per eye), and
 the stream's "Center resolution" is relative to it: at 100% the center of view is streamed
 1:1, as sharp as the lens shows it, while foveation squeezes the edges (default 25%: a
-1746×1886 picture per eye, smaller than the panel). SteamVR's render resolution setting
+1746×1886 picture per eye, smaller than the panel). Where a high center resolution with
+little foveation makes a picture the headset cannot decode, it is limited to the most that it
+can, and the settings page says so. SteamVR's render resolution setting
 supersamples on top. On Windows, check SteamVR's render resolution if the picture looks softer
 than on Linux.
 
@@ -167,7 +169,8 @@ Press **Gather logs** in the desktop app, make the problem happen, then press
 **Stop gathering**. Everything from in between is packed into
 `Downloads/openlink-logs-<date>.zip`: OpenLink's log (at debug level), its status once a
 second, SteamVR's and Steam's logs, the headset's log (sent over the stream; no developer mode
-needed, and with `adb` the whole headset's log too), crash dumps, system logs, and a description
+needed, and with `adb` the whole headset's log too), crash dumps, system logs (on Windows also the
+last week's crashes of OpenLink and SteamVR, so gathering after a crash helps too), and a description
 of the PC (GPUs and drivers, audio, network and Wi-Fi, processes). It can contain user,
 computer and network names and the Steam account name, so send it to the developers only.
 Without a window: `openlink --headless --gather-logs SECONDS`.

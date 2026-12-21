@@ -82,6 +82,17 @@ fn events(file: &str, log: &str, since: &str) -> Cmd {
     Cmd::new(file, "wevtutil", &["qe", log, &format!("/q:{query}"), "/f:text", "/rd:false"]).timeout(Duration::from_secs(60))
 }
 
+/// The last week's events of `log` that match `filter` (more conditions of an event query), as
+/// text, newest first. For what happened before gathering started: testers press the button
+/// after a crash, and by then OpenLink's own log of it is gone with the process.
+fn past_events(file: &str, log: &str, providers: &[&str], filter: &str) -> Cmd {
+    const WEEK_MS: u64 = 7 * 24 * 3600 * 1000;
+    let providers = providers.iter().map(|p| format!("@Name='{p}'")).collect::<Vec<_>>().join(" or ");
+    let query = format!("*[System[Provider[{providers}] and TimeCreated[timediff(@SystemTime) <= {WEEK_MS}]]{filter}]");
+    Cmd::new(file, "wevtutil", &["qe", log, &format!("/q:{query}"), "/f:text", "/rd:true", "/c:50"])
+        .timeout(Duration::from_secs(60))
+}
+
 pub fn commands(since: SystemTime, dir: &Path) -> Vec<Cmd> {
     let since = utc_iso(unix_secs(since).saturating_sub(2)).replace('Z', ".000Z");
     let dxdiag = dir.join("dxdiag.txt");
@@ -92,6 +103,15 @@ pub fn commands(since: SystemTime, dir: &Path) -> Vec<Cmd> {
         events("events-system", "System", &since),
         events("events-wlan", "Microsoft-Windows-WLAN-AutoConfig/Operational", &since),
         events("events-audio", "Microsoft-Windows-Audio/Operational", &since),
+        // Crashes of OpenLink and SteamVR before that (no other program's: those are not our
+        // business), and the graphics drivers' errors, which can be what ended them.
+        past_events(
+            "past-crashes",
+            "Application",
+            &["Application Error", "Application Hang", "Windows Error Reporting"],
+            " and EventData[Data='openlink.exe' or Data='vrserver.exe' or Data='vrcompositor.exe']",
+        ),
+        past_events("past-gpu-errors", "System", &["nvlddmkm", "amdwddmg", "amdkmdag", "Display"], ""),
         // dxdiag writes its own file and takes a while.
         Cmd {
             file: None,

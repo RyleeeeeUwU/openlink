@@ -1333,6 +1333,15 @@ impl Encoder {
     }
 }
 
+/// Memory allocated after the delta map. NVIDIA's encoder reads past the end of the map, by more
+/// than 256 and at most 512 bytes, though the driver asks for no more memory than the map
+/// takes. Where the map ended that close to a page boundary and nothing was mapped after it, the
+/// first frame at that size took the GPU device down (on Linux `Xid 31 ... NVENC0 ... FAULT_PTE
+/// ACCESS_TYPE_VIRT_READ` in the kernel log): on an RTX 4060, at 36 of the 357 positions of the
+/// center resolution and foveation sliders, 100% with 30% among them. 64 KiB is far more than
+/// it was seen to read and costs nothing.
+const QP_MAP_PADDING: u64 = 64 << 10;
+
 /// Creates the delta map image, linear and host visible, and writes `deltas` (row-major,
 /// `extent`) into it directly: implementations need not allow transfers into a quantization
 /// map (RADV does not). It starts `PREINITIALIZED`, which keeps the writes; the first encode
@@ -1361,7 +1370,8 @@ fn create_qp_map(ctx: &Context, profile: &Profile, format: vk::Format, extent: v
     // written within the row pitch the implementation reports.
     unsafe {
         let image = check(d.create_image(&info, None), "vkCreateImage (QP map)")?;
-        let memory = match ctx.bind_image_memory(image, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let memory = match ctx.bind_image_memory_padded(image, host, QP_MAP_PADDING) {
             Ok(m) => m,
             Err(e) => {
                 d.destroy_image(image, None);

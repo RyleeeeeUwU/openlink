@@ -68,8 +68,15 @@ impl App {
             let mut help = String::from("How sharp the middle of the picture is.");
             let mut details = String::from(CENTER_DETAILS);
             if let Some(info) = headset {
-                let (w, h) = info.encoded_size(d.center_resolution_percent);
+                let size = info.stream_size(d.center_resolution_percent, d.foveation_band_percent);
+                let (w, h) = size.eye;
                 help += &format!(" Now {w} × {h} per eye.");
+                if size.center_percent < d.center_resolution_percent {
+                    help += &format!(
+                        " Limited to {}%, the most the headset can decode; lower foveated encoding to go higher.",
+                        size.center_percent
+                    );
+                }
                 let (w, h) = info.render_size();
                 details += &format!(" SteamVR's 100% for this headset is {w} × {h} per eye.");
             }
@@ -79,10 +86,9 @@ impl App {
             divider(ui);
             let mut help = String::from("How much is sent at full detail; the edges get less. Lower is faster.");
             if let Some(info) = headset {
-                let full = info.encoded_size(d.center_resolution_percent);
-                let fraction = d.foveation_band_percent as f32 / 100.0;
-                if let Some(f) = openlink_protocol::foveation::Foveation::new(fraction, &info.fov, full) {
-                    let (w, h) = f.coded_eye_size();
+                let size = info.stream_size(d.center_resolution_percent, d.foveation_band_percent);
+                if size.foveation.is_some() {
+                    let ((w, h), full) = (size.coded_eye_size(), size.eye);
                     let pct = 100.0 * (w * h) as f32 / (full.0 * full.1) as f32;
                     help += &format!(" Now {w} × {h} per eye, {pct:.0}% of the pixels.");
                 }

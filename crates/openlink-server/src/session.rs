@@ -410,7 +410,7 @@ fn stream_config(settings: &Settings, info: &HeadsetInfo) -> StreamConfig {
     // its decoder then reports the failure.
     let codec = crate::encoder::negotiate(crate::encoder::CODECS, &info.decoders, pref)
         .unwrap_or(Codec::H265);
-    let (eye_width, eye_height) = info.encoded_size(settings.center_resolution_percent.clamp(25, 200));
+    let size = info.stream_size(settings.center_resolution_percent, settings.foveation_band_percent);
     // The configured rate if the headset has it, else its closest one.
     let refresh_rate = info
         .refresh_rates
@@ -418,17 +418,12 @@ fn stream_config(settings: &Settings, info: &HeadsetInfo) -> StreamConfig {
         .copied()
         .min_by(|a, b| (a - settings.refresh_rate).abs().total_cmp(&(b - settings.refresh_rate).abs()))
         .unwrap_or(settings.refresh_rate);
-    let foveation = proto::foveation::Foveation::new(
-        settings.foveation_band_percent.clamp(20, 100) as f32 / 100.0,
-        &info.fov,
-        (eye_width, eye_height),
-    );
     StreamConfig {
         codec,
         refresh_rate,
-        eye_width,
-        eye_height,
-        foveation,
+        eye_width: size.eye.0,
+        eye_height: size.eye.1,
+        foveation: size.foveation,
         bitrate_bps: settings.bitrate_mbps as u64 * 1_000_000,
         speakers: settings.speakers,
         microphone: settings.microphone,
