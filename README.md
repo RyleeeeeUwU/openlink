@@ -1,6 +1,6 @@
 # OpenLink
 
-PC VR streaming for Meta Quest headsets that behaves like a native SteamVR headset.
+Zero compromises, high performance, SteamVR native PCVR streamer for Meta Quest headsets
 
 ## Why
 
