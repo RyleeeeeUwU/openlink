@@ -44,6 +44,7 @@
 //! | 40%, 1/2 acceleration from 2 rad/s, 15 ms     | +24%               | 28.5 ms          | 6.7 deg |
 //! | 40%, 3/4, 15 ms, velocities smoothed 8 ms     | +24%               | 29.5 ms          | 5.8 deg |
 //! | 42%, 3/4 from 4 rad/s, 20 ms, braking 10 ms   | +24%               | 28.0 ms          | 6.6 deg |
+//! | 39%, 70% from 4 rad/s, 20 ms, braking 10 ms   | +22%               | 28.5 ms          | 6.3 deg |
 //!
 //! The acceleration is what throws a recoil forward, and a recoil is slow and brief: fitting it
 //! over a longer window averages a recoil out, and believing it only from a faster motion leaves
@@ -51,7 +52,8 @@
 //! the velocities, steadies the saber only as much as it adds lag. A longer window also finds
 //! braking later, which carried the biggest swings further past their end (0.37 rad at worst in
 //! `follows_swings_without_flying_past_their_end` over 25 ms, 0.27 over 15 ms), so braking is
-//! also looked for in the last 10 ms (0.29).
+//! also looked for in the last 10 ms (0.29). Testers wanted that a touch smaller and steadier
+//! still: the last row, which also takes the worst of the biggest swings to 0.26 rad.
 //!
 //! The photon latency itself jumped between 34 and 45 ms every few seconds on that headset (its
 //! display stage taking one more vsync), and with it the reach of a swing in the middle of
@@ -64,7 +66,7 @@ use std::collections::VecDeque;
 /// Share of the measured photon latency to predict over. More trails the hand less but flies
 /// further past the end of a swing: 70% was too much to play with, 25% swung smaller than Oculus
 /// Link (see above).
-pub const PHOTON_SHARE: f64 = 0.42;
+pub const PHOTON_SHARE: f64 = 0.39;
 
 /// Velocities the acceleration is fitted to: longer averages out more noise and the recoil at
 /// the end of a swing (see above), but reports the acceleration later. 15 ms carried the recoil.
@@ -78,7 +80,7 @@ const MIN_SAMPLES: usize = 4;
 /// How much of the fitted acceleration is believed, but for braking, which is believed in full:
 /// underestimating it is what overshoots. Half of it trailed the start of a swing more than it
 /// needed to (see above); all of it would follow the noise.
-const ACCELERATION_SHARE: f64 = 0.75;
+const ACCELERATION_SHARE: f64 = 0.7;
 /// The acceleration is taken to fade with this time constant: a swing does not keep it up.
 const FADE_S: f64 = 0.06;
 /// Metres per radian: weighs linear against angular speed, about a controller's lever arm.
@@ -386,7 +388,7 @@ mod tests {
         // Moving at 1 m/s, the position predicted is the horizon in metres.
         let reach = |p: &mut SwingPredictor, i: i64, horizon_s| p.predict(&s, i * STEP_NS, horizon_s, 0.0).position.x;
         assert!((reach(&mut p, 0, 0.014) - 0.014).abs() < 1e-9);
-        // One frame more at 90 Hz, 42% of it.
+        // About what one frame more at 90 Hz adds.
         let after = reach(&mut p, 1, 0.0187);
         assert!(after - 0.014 < 1e-5, "{after}");
         let mut last = after;

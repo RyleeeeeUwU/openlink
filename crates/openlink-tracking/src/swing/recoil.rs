@@ -156,12 +156,12 @@ fn keeps_the_larger_swings_but_not_the_wobble() {
         let steady = score(STEADY.0, STEADY.1, photons, late, noise);
         let wobbly = score(WOBBLY.0, WOBBLY.1, photons, late, noise);
         println!("{photons} s, {late} late, noise {noise}: now {now:.2?}\n  steady {steady:.2?}\n  wobbly {wobbly:.2?}");
-        assert!(now.jitter_deg < 0.9 * wobbly.jitter_deg, "jitter {now:?} vs {wobbly:?}");
-        assert!(now.behind_ms < wobbly.behind_ms + 1.0, "lag {now:?} vs {wobbly:?}");
+        assert!(now.jitter_deg < 0.85 * wobbly.jitter_deg, "jitter {now:?} vs {wobbly:?}");
+        assert!(now.behind_ms < wobbly.behind_ms + 1.5, "lag {now:?} vs {wobbly:?}");
         assert!(now.behind_ms < steady.behind_ms - 1.0, "lag {now:?} vs {steady:?}");
-        // The swing is drawn smaller than the wobbly tuning's by a sliver only, at most 5% of
-        // the hand's, and still larger than 0.2.0's.
-        let ok = now.larger < wobbly.larger && now.larger > wobbly.larger - 5.0 && now.larger > steady.larger + 2.0;
+        // Testers settled between the two: smaller than the wobbly tuning's, by at most 7% of
+        // the hand's swing, and still larger than 0.2.0's.
+        let ok = now.larger < wobbly.larger && now.larger > wobbly.larger - 7.0 && now.larger > steady.larger + 1.5;
         assert!(ok, "swing {now:?} vs {steady:?} and {wobbly:?}");
     }
 }
@@ -178,12 +178,13 @@ fn report() {
     let rows = [
         ("0.2.0", STEADY.0, STEADY.1),
         ("before", WOBBLY.0, WOBBLY.1),
+        ("42%, 3/4 acceleration", tuning(0.75, 4.0, 20, 10), 0.42),
         ("now", Tuning::default(), PHOTON_SHARE),
         ("1/2 acceleration, 15 ms", tuning(0.5, 2.0, 15, 15), 0.40),
-        ("from 2 rad/s, 15 ms", tuning(0.75, 2.0, 15, 15), PHOTON_SHARE),
-        ("from 4 rad/s, 15 ms", tuning(0.75, 4.0, 15, 15), PHOTON_SHARE),
-        ("from 4 rad/s, 20 ms", tuning(0.75, 4.0, 20, 20), PHOTON_SHARE),
-        ("from 4 rad/s, 25/10 ms", tuning(0.75, 4.0, 25, 10), PHOTON_SHARE),
+        ("from 2 rad/s, 15 ms", tuning(0.75, 2.0, 15, 15), 0.42),
+        ("from 4 rad/s, 15 ms", tuning(0.75, 4.0, 15, 15), 0.42),
+        ("from 4 rad/s, 20 ms", tuning(0.75, 4.0, 20, 20), 0.42),
+        ("from 4 rad/s, 25/10 ms", tuning(0.75, 4.0, 25, 10), 0.42),
     ];
     println!("larger %, behind ms, jitter deg: 34 ms exact | 34 ms, velocities 6 ms late, noisy | 45 ms, same");
     for (name, t, share) in rows {

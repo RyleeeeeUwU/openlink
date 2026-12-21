@@ -61,7 +61,7 @@ snaps back. That is the floppy-saber feel.
    to `TrackedDevicePoseUpdated` from the link thread the moment they arrive, not on the next
    `RunFrame`.
    SteamVR predicts to its vsync. From there to the photons (27-32 ms on a Quest 3 at 90 Hz over
-   USB) the driver carries the controllers itself, over 42% of the measured latency
+   USB) the driver carries the controllers itself, over 39% of the measured latency
    (`openlink-tracking`'s `SwingPredictor`). It moves the controller as a rigid body: a wrist
    flick turns it by 75 degrees or more within the prediction, and SteamVR's straight line
    takes the position off that arc. Following position and rotation each with its own
@@ -77,8 +77,9 @@ snaps back. That is the floppy-saber feel.
    recoil forward, rocking the saber 20 degrees from frame to frame in the SteamVR mirror. The
    acceleration is now fitted over 20 ms instead of 15 and believed only from 4 rad/s, which
    leaves aiming and recoils alone, while braking is still found within 10 ms. In a simulation
-   with recoils (`swing/recoil.rs`) that cuts the frame-to-frame jitter by 12% for 0.5 ms of
-   lag, and the swing is drawn 3% smaller.
+   with recoils (`swing/recoil.rs`) that cut the frame-to-frame jitter by 12% for 0.5 ms of
+   lag, with the swing drawn 3% smaller. Testers asked for a touch more of the same: 39% and 70%
+   of the acceleration, another 5% less jitter for another 0.5 ms.
    The horizon follows a new photon latency over a few seconds: on a tester's Quest 3 it jumped
    between 34 and 45 ms every few seconds (the display stage taking one more vsync), which
    changed the reach of a swing mid-play.
