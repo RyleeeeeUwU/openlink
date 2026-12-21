@@ -177,7 +177,7 @@ Without a window: `openlink --headless --gather-logs SECONDS`.
 
 ## Wi-Fi and USB cable
 
-**Wi-Fi (working).** The default and the only mode in use today. The headset finds the PC by LAN
+**Wi-Fi.** The default mode in use today. The headset finds the PC by LAN
 broadcast; to point it at a specific PC instead, run
 `adb shell setprop debug.openlink.server 192.168.1.10`. For a clean stream:
 
