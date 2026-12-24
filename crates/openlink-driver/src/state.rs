@@ -181,6 +181,16 @@ pub struct Shared {
     pub play_area: Mutex<openlink_protocol::PlayArea>,
 }
 
+impl Shared {
+    /// The headset display's frame period in seconds: as measured, or its nominal one until then.
+    pub fn frame_period_s(&self) -> f64 {
+        match self.vsync_period_ns.load(std::sync::atomic::Ordering::Acquire) {
+            measured if measured > 0 => measured as f64 * 1e-9,
+            _ => 1.0 / f64::from(self.display.lock().unwrap().refresh_rate.max(1.0)),
+        }
+    }
+}
+
 static SHARED: OnceLock<Shared> = OnceLock::new();
 
 pub fn shared() -> &'static Shared {

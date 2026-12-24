@@ -3,13 +3,13 @@
 //! Tracking is pushed to SteamVR **from this thread the moment a packet arrives**, rather than
 //! being buffered until the next `RunFrame`, so a pose never waits on vrserver's main loop.
 
-use crate::devices::{self, to_ovr_pose};
+use crate::devices::{self, to_ovr_pose, to_ovr_pose_from};
 use crate::host::host;
 use crate::presence::Presence;
 use crate::ovr::{k_unTrackedDeviceIndexInvalid, prop, DriverPose_t};
 use crate::state::{display_cache, shared, DisplayConfig};
 use openlink_protocol::{self as proto, time::monotonic_ns, FromDriver, Hand, ToDriver};
-use openlink_tracking::{controller_raw_from_grip, to_driver_pose, ControllerModel, SwingPredictor, PHOTON_SHARE};
+use openlink_tracking::{controller_raw_from_grip, straight_point, to_driver_pose, ControllerModel, SwingPredictor};
 use openlink_protocol::net::CloneSocket;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,8 +186,6 @@ fn handle(
             let h = host();
             let now = monotonic_ns();
             let model = *s.controller_model.lock().unwrap();
-            // About how far SteamVR extrapolates by itself: to one of the next two vsyncs.
-            let steamvr_s = 1.5 / f64::from(s.display.lock().unwrap().refresh_rate.clamp(30.0, 240.0));
 
             let hmd_id = s.hmd_id.load(Ordering::Acquire);
             // An invalid head sample carries no pose (identity, at the floor): SteamVR has been
@@ -226,12 +224,14 @@ fn handle(
                             &s.prediction,
                         );
                         presence.seen(&st, &c.input, Instant::now());
-                        // SteamVR predicts to vsync only (SecondsFromVsyncToPhotons is 0): carry the
-                        // sample towards the photons here, along its arc (see `SwingPredictor`).
-                        let horizon_s =
-                            PHOTON_SHARE * s.photon_latency_us.load(Ordering::Acquire) as f64 * 1e-6;
-                        let predicted = swing.predict(&st, sample.sample_time_ns, horizon_s, steamvr_s);
-                        h.pose_updated(id, &to_ovr_pose(&predicted));
+                        // SteamVR carries the motion on for as long as the game asks. Calling the
+                        // sample older makes that as long as Link does, and giving the pose at
+                        // Link's point of the controller makes the same point go straight (see
+                        // `SwingPredictor`).
+                        let photons_s = s.photon_latency_us.load(Ordering::Acquire) as f64 * 1e-6;
+                        let predicted = swing.predict(&st, sample.sample_time_ns, s.frame_period_s(), photons_s);
+                        let point = straight_point(model[hand as usize], hand);
+                        h.pose_updated(id, &to_ovr_pose_from(&predicted, point));
                         if let Some(handles) = &handles {
                             devices::update_inputs(handles, &c.input, st.time_offset_s);
                         }

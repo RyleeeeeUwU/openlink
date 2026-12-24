@@ -60,29 +60,49 @@ snaps back. That is the floppy-saber feel.
    to its own photon time with its own model, exactly as it does for Index controllers. Poses go
    to `TrackedDevicePoseUpdated` from the link thread the moment they arrive, not on the next
    `RunFrame`.
-   SteamVR predicts to its vsync. From there to the photons (27-32 ms on a Quest 3 at 90 Hz over
-   USB) the driver carries the controllers itself, over 39% of the measured latency
-   (`openlink-tracking`'s `SwingPredictor`). It moves the controller as a rigid body: a wrist
-   flick turns it by 75 degrees or more within the prediction, and SteamVR's straight line
-   takes the position off that arc. Following position and rotation each with its own
-   acceleration was worse still: on a headset the centre of rotation flopped about. In simulated
-   flicks the wrist strayed 14 cm that way, 10 cm in a straight line and 1 cm as a rigid body.
-   SteamVR gets the chord of its part of the arc as the velocity.
-   The share is kept low because prediction only learns of a swing's end once the hand brakes:
-   at 70% it felt responsive on a headset but flew past the end of even small swings, too sloppy
-   for Beat Saber. With braking believed in full, 25% kept the pivot still but barely
-   overshot, and swung smaller than Oculus Link at the same refresh rate. 40%, with three
-   quarters of a speeding-up hand's acceleration believed, gave the swings wanted but "all over
-   the place": where a swing stops the hand recoils at 8-11 Hz, and the prediction threw the
-   recoil forward, rocking the saber 20 degrees from frame to frame in the SteamVR mirror. The
-   acceleration is now fitted over 20 ms instead of 15 and believed only from 4 rad/s, which
-   leaves aiming and recoils alone, while braking is still found within 10 ms. In a simulation
-   with recoils (`swing/recoil.rs`) that cut the frame-to-frame jitter by 12% for 0.5 ms of
-   lag, with the swing drawn 3% smaller. Testers asked for a touch more of the same: 39% and 70%
-   of the acceleration, another 5% less jitter for another 0.5 ms.
-   The horizon follows a new photon latency over a few seconds: on a tester's Quest 3 it jumped
-   between 34 and 45 ms every few seconds (the display stage taking one more vsync), which
-   changed the reach of a swing mid-play.
+   How far ahead that is, the game decides. Beat Saber (Unity, OpenXR, 90 Hz) moves its sabers by
+   poses it asks for at the start of its update, 31 ms ahead; with the sample's own age that is
+   almost three frame periods, and the photons come another 24-34 ms later on a Quest 3. (Seen with an
+   OpenXR API layer. Unity asks again just before drawing, 22 ms ahead, but the sabers do not use
+   that.) SteamVR covers its part in a straight line at the reported velocities.
+   Link does the same, and OpenLink copies it. Beat Saber was recorded over Link for 14 minutes
+   (Quest 3, 90 Hz), with an OpenXR API layer that asked Link's runtime for the controllers now
+   and 10-80 ms ahead all the while. Every answer was the newest measurement carried on in a
+   straight line at its own velocities (`q · exp(ω t)`, `p + v t`), exactly, at any speed and any
+   distance. Nothing is shortened, damped or bent. Two numbers remain:
+   - **How long.** The poses the sabers move by are carried on for 59 ms from the measurement (10th
+     to 90th percentile 57.6-61.2). The velocities of a sample from the headset app belong to a
+     moment 5 ms before it, from which its runtime had already carried the pose on, so the driver
+     has SteamVR go 54 ms from the sample, by calling it older than it is (`poseTimeOffset`;
+     `openlink-tracking`'s `SwingPredictor`). Never past the photons, which are nearer than that
+     at 165 Hz.
+   - **Which point goes straight.** While a controller turns, only one point of it can. Link's is
+     5 cm from SteamVR's origin (`[0, −0.0196, −0.0460]` from the grip), which puts the controller
+     some 30 mm elsewhere in a fast swing. The driver hands the pose over at that point and gives
+     the way back to the origin in `vecDriverFromHeadTranslation`, which SteamVR applies after
+     predicting.
+
+   With both, SteamVR's answers for a replayed recording are Link's formula to 0.01° and 0.1 mm
+   (median, over 10 rad/s). The pose and velocities SteamVR reports stay the measured ones, so
+   throwing in games is not affected.
+   Overshoot is part of this: it hides the latency, and Link's swings have it too. Everything
+   cleverer felt wrong on a headset. Position and rotation each with its own acceleration made the
+   centre of rotation flop about; a rigid body moved along its arc was floaty, shaky and hard to
+   aim with; a line that got shorter with speed and braking drew full swings small and late; one
+   that got longer while speeding up was "insanely wild". The first version (SteamVR's time and
+   60% of the photon latency) had "perfect form", went slightly too far and grew with the latency.
+   What a saber lags behind the hand is therefore the pipeline's own latency beyond those 59 ms.
+   Prediction must not be stretched to hide that; the pipeline has to get shorter.
+   Judged on a headset, after the same recording had been made over OpenLink: "seems perfect now".
+   The first of those (10 minutes, 90 Hz) had Link's straight line and point, but went on for
+   57.5 ms instead of 59.3; with the ages of samples and velocities measured in it, the second
+   (6 minutes) had 58.8 ms for the left hand and 59.3 for the right. From the game's question to
+   the photons OpenLink took 67 ms, against the 52 ms Link reports. Link has not been recorded at
+   other rates.
+
+   The photon latency used follows a new value over a few seconds: on a tester's Quest 3 it jumped
+   between 34 and 45 ms every few seconds (the display stage taking one more vsync), which would
+   move a slowly moving controller back and forth.
 4. **Stale data holds still.** If a sample is more than 100 ms old (a Wi-Fi stall), velocities
    are zeroed so SteamVR holds the pose instead of extrapolating it across the room.
 5. **Head error is fixed on the headset.** Each frame carries the pose SteamVR rendered it with.

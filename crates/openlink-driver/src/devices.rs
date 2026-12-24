@@ -4,7 +4,8 @@ use crate::host::host;
 use crate::ovr::*;
 use crate::state::{shared, ControllerHandles, DisplayConfig};
 use openlink_protocol::{buttons, hmd_model_number, ControllerInput, Hand};
-use openlink_tracking::{ControllerModel, DriverPoseState};
+use glam::DVec3;
+use openlink_tracking::{seen_from, ControllerModel, DriverPoseState};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::Ordering;
 
@@ -37,6 +38,14 @@ pub fn to_ovr_pose(s: &DriverPoseState) -> DriverPose_t {
     } else {
         TrackingResult_Running_OutOfRange
     };
+    p
+}
+
+/// The same pose, handed over at `point` of the device: SteamVR extrapolates that point in a
+/// straight line and puts the device's origin around it afterwards.
+pub fn to_ovr_pose_from(s: &DriverPoseState, point: DVec3) -> DriverPose_t {
+    let mut p = to_ovr_pose(&seen_from(s, point));
+    p.vecDriverFromHeadTranslation = (-point).to_array();
     p
 }
 
@@ -156,14 +165,7 @@ unsafe extern "C" fn hmd_activate(_this: *mut c_void, id: u32) -> EVRInitError {
         h.pose_updated(id, &DriverPose_t::disconnected());
         #[cfg(any(target_os = "linux", windows))]
         if use_direct_mode() {
-            let vsync = crate::direct_mode::VsyncThread::start(|| {
-                let measured = shared().vsync_period_ns.load(Ordering::Acquire);
-                if measured > 0 {
-                    (1e9 / measured as f64) as f32
-                } else {
-                    shared().display.lock().unwrap().refresh_rate
-                }
-            });
+            let vsync = crate::direct_mode::VsyncThread::start(|| (1.0 / shared().frame_period_s()) as f32);
             *crate::VSYNC.lock().unwrap() = Some(vsync);
         }
         log::info!("HMD activated as device {id} (direct mode: {})", use_direct_mode());
