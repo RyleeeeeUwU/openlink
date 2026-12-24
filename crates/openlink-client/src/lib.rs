@@ -15,6 +15,7 @@
 //! platform records on.
 
 pub mod pacing;
+pub mod status;
 
 use openlink_protocol::{
     self as proto,
@@ -66,6 +67,9 @@ pub struct ClientState {
     pub video_overflow: u64,
     /// When the server last asked for the headset's log ([`ServerMessage::LogCapture`]).
     pub log_capture: Option<Instant>,
+    /// When the server last showed that it is there and takes us: its clock pings (four a
+    /// second) and `Welcome`s (two) count, video does not need to.
+    pub last_heard: Option<Instant>,
 }
 
 impl ClientState {
@@ -78,6 +82,8 @@ impl ClientState {
 
 /// Frames waiting for the decoder. More than this and the oldest are of no use anyway.
 const VIDEO_QUEUE: usize = 4;
+/// How often the receive thread looks whether the client is gone while nothing arrives.
+const RX_POLL: Duration = Duration::from_millis(250);
 /// Reserve the game audio buffer keeps against Wi-Fi jitter, on top of what the jitter needs.
 const SPEAKER_MARGIN_MS: u32 = 10;
 
@@ -90,6 +96,39 @@ pub struct Client {
     speakers: Arc<Mutex<JitterBuffer>>,
     /// Testing: video datagrams to throw away, in millionths ([`Client::simulate_video_loss`]).
     video_loss_ppm: Arc<std::sync::atomic::AtomicU32>,
+    give_up_after: Option<Duration>,
+    /// Ends the receive thread, and with it the video frames' channel.
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+/// How long the server has been silent, as far as this thread can tell.
+struct Silence {
+    since: Instant,
+    last_tick: Instant,
+}
+
+impl Silence {
+    /// A thread that did not run for this long was not listening either: the headset slept.
+    const ASLEEP: Duration = Duration::from_secs(1);
+
+    fn new(now: Instant) -> Self {
+        Self { since: now, last_tick: now }
+    }
+
+    fn tick(&mut self, now: Instant, last_heard: Option<Instant>) -> Duration {
+        if now - self.last_tick >= Self::ASLEEP {
+            self.since = now;
+        }
+        self.last_tick = now;
+        self.since = last_heard.map_or(self.since, |t| t.max(self.since));
+        now.saturating_duration_since(self.since)
+    }
 }
 
 impl Client {
@@ -111,6 +150,9 @@ impl Client {
         let rx_speakers = speakers.clone();
 
         let rx_sock = sock.clone_socket()?;
+        rx_sock.set_read_timeout(Some(RX_POLL))?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let rx_closed = closed.clone();
         let rx_state = state.clone();
         let video_loss_ppm = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let rx_loss = video_loss_ppm.clone();
@@ -123,9 +165,18 @@ impl Client {
                 loop {
                     let n = match rx_sock.recv(&mut buf) {
                         Ok(n) => n,
-                        // Nothing listening yet (ICMP port unreachable) or socket closed.
-                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
-                        Err(_) => return,
+                        Err(e) => {
+                            use std::io::ErrorKind::{ConnectionRefused, TimedOut, WouldBlock};
+                            if rx_closed.load(Ordering::Acquire) {
+                                return;
+                            }
+                            // Refused: nothing listens there yet (ICMP port unreachable). Other
+                            // errors are the network going away for a moment.
+                            if !matches!(e.kind(), ConnectionRefused | TimedOut | WouldBlock) {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            continue;
+                        }
                     };
                     if video::is_video(&buf[..n]) {
                         let loss = rx_loss.load(std::sync::atomic::Ordering::Relaxed);
@@ -149,12 +200,14 @@ impl Client {
                     let t1 = monotonic_ns();
                     match proto::decode::<ServerMessage>(&buf[..n]) {
                         Ok(ServerMessage::ClockPing { t0 }) => {
+                            // Answered first: the reply's timing is what clock sync measures.
                             let pong = HeadsetMessage::ClockPong {
                                 t0,
                                 t1,
                                 t2: monotonic_ns(),
                             };
                             let _ = rx_sock.send(&proto::encode(&pong));
+                            rx_state.lock().unwrap().last_heard = Some(Instant::now());
                         }
                         Ok(ServerMessage::Welcome(cfg)) => {
                             let mut st = rx_state.lock().unwrap();
@@ -165,6 +218,7 @@ impl Client {
                                 rx_speakers.lock().unwrap().reset();
                             }
                             st.welcome = Some(cfg);
+                            st.last_heard = Some(Instant::now());
                         }
                         Ok(ServerMessage::Haptics(p)) => {
                             let _ = tx.send(p);
@@ -195,7 +249,15 @@ impl Client {
             video: Some(video),
             speakers,
             video_loss_ppm,
+            give_up_after: None,
+            closed,
         })
+    }
+
+    /// Has [`Client::run`] return once the server was silent for `after`, rather than wait for it
+    /// forever: it may be reachable in another way by then.
+    pub fn give_up_after(&mut self, after: Duration) {
+        self.give_up_after = Some(after);
     }
 
     /// Testing: throws away this share of the video datagrams as they arrive, as a lossy
@@ -244,7 +306,8 @@ impl Client {
         self.server
     }
 
-    /// Run until `stop` is set: say Hello until welcomed, then stream tracking at `rate_hz`.
+    /// Run until `stop` is set (or the server is given up, [`Client::give_up_after`]): say Hello
+    /// until welcomed, then stream tracking at `rate_hz`.
     pub fn run(&mut self, source: &mut impl TrackingSource, rate_hz: f64, stop: &AtomicBool) {
         let period = Duration::from_secs_f64(1.0 / rate_hz);
         let mut next = Instant::now();
@@ -253,9 +316,18 @@ impl Client {
         let mut last_status: Option<Instant> = None;
         let mut last_stats: Option<Instant> = None;
         let mut last_play_area: Option<PlayArea> = None;
+        let mut silence = Silence::new(next);
 
         while !stop.load(Ordering::Acquire) {
-            let welcomed = self.state.lock().unwrap().welcome.is_some();
+            let (welcomed, last_heard) = {
+                let st = self.state.lock().unwrap();
+                (st.welcome.is_some(), st.last_heard)
+            };
+            let silent = silence.tick(Instant::now(), last_heard);
+            if self.give_up_after.is_some_and(|after| silent >= after) {
+                log::info!("nothing from the server for {} s; giving it up", silent.as_secs());
+                break;
+            }
             if !welcomed && last_hello.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
                 let _ = self
                     .sock
@@ -346,22 +418,29 @@ fn on_video(
     state.lock().unwrap().video = reassembler.stats;
 }
 
+/// A server that answered a discovery.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub addr: SocketAddr,
+    pub config: StreamConfig,
+}
+
 /// Finds a server on the LAN: broadcasts `Hello` until one answers with `Welcome`, for up to
 /// `timeout`. The server then simply sees the real client's `Hello` as a reconnect.
-pub fn discover(info: &HeadsetInfo, timeout: Duration) -> std::io::Result<Option<SocketAddr>> {
+pub fn discover(info: &HeadsetInfo, timeout: Duration) -> std::io::Result<Option<Found>> {
     discover_at(info, SocketAddr::from(([255, 255, 255, 255], proto::SERVER_PORT)), timeout)
 }
 
 /// Finds a server on a USB network link (NCM), which is IPv6 link-local only: `Hello` goes to
 /// the all-nodes multicast address on the interface `scope_id`. The server's USB service relays
 /// it (`server/src/usb.rs`) and answers from the PC's own link-local address.
-pub fn discover_usb(info: &HeadsetInfo, scope_id: u32, timeout: Duration) -> std::io::Result<Option<SocketAddr>> {
+pub fn discover_usb(info: &HeadsetInfo, scope_id: u32, timeout: Duration) -> std::io::Result<Option<Found>> {
     let all_nodes = std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
     discover_at(info, std::net::SocketAddrV6::new(all_nodes, proto::SERVER_PORT, 0, scope_id).into(), timeout)
 }
 
 /// Sends `Hello` to `target` (a broadcast or multicast address) until a server answers.
-fn discover_at(info: &HeadsetInfo, target: SocketAddr, timeout: Duration) -> std::io::Result<Option<SocketAddr>> {
+fn discover_at(info: &HeadsetInfo, target: SocketAddr, timeout: Duration) -> std::io::Result<Option<Found>> {
     let sock = if target.is_ipv4() {
         let sock = openlink_protocol::net::bind_udp("0.0.0.0:0")?;
         sock.set_broadcast(true)?;
@@ -379,9 +458,9 @@ fn discover_at(info: &HeadsetInfo, target: SocketAddr, timeout: Duration) -> std
         while Instant::now() < deadline {
             match sock.recv_from(&mut buf) {
                 Ok((n, from)) => {
-                    if let Ok(ServerMessage::Welcome(_)) = proto::decode::<ServerMessage>(&buf[..n]) {
+                    if let Ok(ServerMessage::Welcome(config)) = proto::decode::<ServerMessage>(&buf[..n]) {
                         let _ = sock.send_to(&proto::encode(&HeadsetMessage::Disconnect), from);
-                        return Ok(Some(from));
+                        return Ok(Some(Found { addr: from, config }));
                     }
                 }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
@@ -394,14 +473,22 @@ fn discover_at(info: &HeadsetInfo, target: SocketAddr, timeout: Duration) -> std
 
 /// The headset end of a USB cable connection ([`openlink_protocol::usb`]): a loopback UDP
 /// address to give [`Client::connect`] as the server, relayed over the `adb reverse` port.
+/// Closed when dropped.
 pub struct UsbTunnel {
     addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for UsbTunnel {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 impl UsbTunnel {
     /// Opens the tunnel if the PC end answers on `tunnel` (loopback [`openlink_protocol::usb::TUNNEL_PORT`] on a
     /// headset) within `timeout`; `Ok(None)` if it does not (no cable, adb not forwarding, or
-    /// the server is in Wi-Fi mode). The relay then lives as long as the process and reconnects
+    /// the server does not take ADB). The relay then lives as long as this value and reconnects
     /// on its own when the cable or the server comes back, so the client never notices: the
     /// server simply sees a new address and has it say Hello again.
     pub fn open(tunnel: SocketAddr, timeout: Duration) -> std::io::Result<Option<Self>> {
@@ -411,25 +498,35 @@ impl UsbTunnel {
         };
         let udp = openlink_protocol::net::bind_udp((std::net::Ipv4Addr::LOCALHOST, 0))?;
         openlink_protocol::net::set_recv_buffer(&udp, 1 << 20);
+        // So that `stop` is seen without a client.
+        udp.set_read_timeout(Some(Duration::from_millis(100)))?;
         let addr = udp.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         std::thread::Builder::new().name("openlink-usb".into()).spawn(move || {
             // The client speaks first (Hello); its address is where the PC's datagrams go.
             // Peeked, so the relay forwards it. (A full-size buffer: Windows fails a peek
             // into a smaller one.)
             let mut peek = vec![0u8; 65536];
             loop {
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Ok((_, from)) = udp.peek_from(&mut peek) {
                     if udp.connect(from).is_ok() {
                         break;
                     }
                 }
             }
-            let never = AtomicBool::new(false);
             let mut tcp = Some(tcp);
-            loop {
+            while !stopped.load(Ordering::Acquire) {
                 if let Some(tcp) = tcp.take() {
                     log::info!("USB: tunnel up");
-                    match usb::pump(tcp, &udp, &never) {
+                    match usb::pump(tcp, &udp, &stopped) {
+                        Ok(()) if stopped.load(Ordering::Acquire) => {
+                            log::info!("USB: tunnel closed");
+                            return;
+                        }
                         Ok(()) => log::info!("USB: tunnel closed; reconnecting"),
                         Err(e) => log::info!("USB: tunnel failed ({e}); reconnecting"),
                     }
@@ -438,7 +535,7 @@ impl UsbTunnel {
                 tcp = usb::connect(tunnel, Duration::from_secs(1)).ok();
             }
         })?;
-        Ok(Some(Self { addr }))
+        Ok(Some(Self { addr, stop }))
     }
 
     /// Where the client sends to reach the server.
@@ -531,7 +628,76 @@ impl MicSender {
 
 #[cfg(test)]
 mod tests {
-    use super::log_chunks;
+    use super::*;
+
+    #[test]
+    fn silence_counts_from_the_last_sign_of_the_server() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut s = Silence::new(start);
+        let mut silent = Duration::ZERO;
+        for ms in (0..=5_000).step_by(2) {
+            silent = s.tick(at(ms), None);
+        }
+        assert_eq!(silent, Duration::from_secs(5), "never heard at all");
+        assert_eq!(s.tick(at(5_002), Some(at(4_902))), Duration::from_millis(100));
+        assert_eq!(s.tick(at(5_102), Some(at(4_902))), Duration::from_millis(200));
+        // The headset slept for a minute: that says nothing about the server.
+        assert_eq!(s.tick(at(65_000), Some(at(4_902))), Duration::ZERO);
+        assert_eq!(s.tick(at(65_500), Some(at(4_902))), Duration::from_millis(500));
+    }
+
+    struct Still;
+
+    impl TrackingSource for Still {
+        fn info(&self) -> HeadsetInfo {
+            HeadsetInfo {
+                model: "test".into(),
+                serial: "test".into(),
+                eye_width: 100,
+                eye_height: 100,
+                refresh_rates: vec![90.0],
+                current_refresh_rate: 90.0,
+                ipd_m: 0.063,
+                fov: [proto::Fov { angle_left: -0.8, angle_right: 0.8, angle_up: 0.8, angle_down: -0.8 }; 2],
+                decoders: vec![proto::Codec::H265],
+            }
+        }
+        fn sample(&mut self, time_ns: i64) -> TrackingSample {
+            let hmd = proto::Motion {
+                pose: proto::Pose::IDENTITY,
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                flags: Default::default(),
+            };
+            TrackingSample { sample_time_ns: time_ns, hmd, controllers: [None; 2] }
+        }
+    }
+
+    /// The server goes away: the client is given up after the time asked for, not before, and
+    /// what hangs on it ends too.
+    #[test]
+    fn a_vanished_server_is_given_up() {
+        let server = proto::net::bind_udp("127.0.0.1:0").unwrap();
+        let mut client = Client::connect(server.local_addr().unwrap()).unwrap();
+        client.give_up_after(Duration::from_millis(600));
+        let frames = client.video_frames().unwrap();
+        let pings = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (_, from) = server.recv_from(&mut buf).unwrap();
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(100));
+                server.send_to(&proto::encode(&ServerMessage::ClockPing { t0: 1 }), from).unwrap();
+            }
+            Instant::now()
+        });
+        client.run(&mut Still, 500.0, &AtomicBool::new(false));
+        let silent = pings.join().unwrap().elapsed();
+        assert!(silent >= Duration::from_millis(550), "given up after {silent:?}");
+        assert!(silent < Duration::from_secs(3), "given up only after {silent:?}");
+        drop(client);
+        assert!(frames.recv_timeout(Duration::from_secs(5)).is_err_and(|e| e == mpsc::RecvTimeoutError::Disconnected));
+    }
 
     #[test]
     fn log_chunks_split_at_lines_and_characters() {

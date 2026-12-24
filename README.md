@@ -39,11 +39,12 @@ headset-side rows only differ where the PC side does.
 | PC hotspot (wireless, no router) | ✅ Done | ❌ Not working yet (hidden on Linux) |
 | SteamVR dashboard | ✅ Done | ✅ Done (laptops: Steam on the streaming GPU) |
 | SteamVR throttling behavior support | ✅ Done | ✅ Done |
-| SteamVR motion smoothing | 🟡 Works with a simulated headset, not yet tried on a real one | ❔ Untested (same code, server not built there yet) |
+| Motion smoothing (off by default) | 🟡 Works with a simulated headset, not yet tried on a real one | ❔ Untested (same code, server not built there yet) |
 | High performance | ✅ High encoding performance | ✅ Unbelievable encoding performance |
 | Guided GUI setup | 🟡 Setup page checks and installs what the PC needs; pairing the headset is not guided yet | 🟡 Same, not yet tried on Linux |
 | Better GUI | ✅ Done | ❔ Untested (same code) |
-| Quest GUI | 📋 Planned | 📋 Planned |
+| Runs in the background (system tray) | ✅ Done | ❔ Untested |
+| Quest GUI | 🟡 Status text while no PC is connected | 🟡 Same |
 | AMD GPU support | ✅ Done | ✅ Done |
 | NVIDIA GPU support | ✅ Done | ✅ Done |
 | Battery status in SteamVR | ✅ Done | ✅ Done |
@@ -62,17 +63,19 @@ What the rows mean:
   connected. Windows cannot create audio devices without a kernel driver, so there the desktop
   app installs the virtual speakers and microphone that come with Steam, and SteamVR switches
   to them while it runs (see [Windows](#windows)).
-- **Wired streaming:** the desktop app's "USB cable" setting streams over the headset's USB
-  cable, and only over it: as a USB network link (Horizon OS's USB networking, no developer
-  mode), or through `adb` on headsets in developer mode. See
-  [Wi-Fi and USB cable](#wi-fi-and-usb-cable).
+- **Wired streaming:** the desktop app's "USB cable" setting, the default, streams over the
+  headset's USB cable, and only over it: as a USB network link (Horizon OS's USB networking, no
+  developer mode) or, if "ADB fallback" is ticked too, through `adb` on headsets in developer
+  mode. See [USB cable and Wi-Fi](#usb-cable-and-wi-fi).
 - **PC hotspot:** the "PC hotspot" setting has the PC host a Wi-Fi network of its own,
   "OpenLink streaming", on one of its wireless cards (5 or 6 GHz), and the headset streams over
   it with no router in between. Windows only for now. See [PC hotspot](#pc-hotspot).
 - **SteamVR throttling behavior:** the behavior chosen in SteamVR's per-app settings is applied
   to the stream.
-- **SteamVR motion smoothing:** the switch in SteamVR's settings (and its per-app override)
-  works. A game that cannot keep up with the headset is held at half its refresh rate, and the
+- **Motion smoothing:** off unless switched on on the desktop app's Video page. (SteamVR's own
+  settings show it as not supported, because they do so for any headset that goes by the name
+  Link uses, which games need to recognise it. While OpenLink's switch is on, per-app choices
+  made there earlier still apply.) A game that cannot keep up with the headset is held at half its refresh rate, and the
   desktop app synthesizes every other frame from the motion in the game's last two. The
   statistics window shows how many. Expect small distortions around the edges of fast objects.
 - **High performance:** measured on an RX 6800 under Windows: convert 1–1.6 ms and encode
@@ -92,10 +95,17 @@ What the rows mean:
   driver off after a crash. Walking through pairing the headset is still to come.
 - **Better GUI:** the `openlink` window shows the driver, the headset and how it is connected,
   its battery, the stream and its latency, and what to do next. Warnings say what to do and have
-  a Copy button, as does any command in them. Video, audio (with level meters) and connection
-  settings have a page each; details are in the statistics window.
-- **Quest GUI:** the app connects on its own (LAN discovery) but shows nothing in the headset
-  before the stream starts: no status, pairing or settings screen.
+  a Copy button, as does any command in them. Video, audio (with level meters), tracking and
+  connection settings have a page each; details are in the statistics window.
+- **Runs in the background:** closing the window leaves OpenLink in the system tray, still
+  streaming; the window itself is gone and costs nothing. Click the icon to open it again (so
+  does starting OpenLink once more), or right-click it and pick "Quit OpenLink" to end it. On
+  Linux this needs a desktop with a tray: KDE Plasma has one, GNOME needs the AppIndicator
+  extension (Ubuntu ships it). Without one, closing the window still quits.
+- **Quest GUI:** while no PC is connected, the app says in the headset that OpenLink is running
+  and waiting, and for a moment how it is connecting once it finds one. The text is gone while
+  the stream runs, and comes back 15 seconds after the PC was last heard. There is no pairing or
+  settings screen yet.
 - **GPU support:** any GPU whose driver has Vulkan Video H.265 encode should work. AMD is
   verified on both systems; on Linux, AMD encodes now overlap the next frame's convert as on
   Windows and NVIDIA (not yet measured on an AMD GPU). NVIDIA's Windows driver (596.49, RTX 4060 Laptop GPU) passes the
@@ -177,9 +187,22 @@ of the PC (GPUs and drivers, audio, network and Wi-Fi, processes). It can contai
 computer and network names and the Steam account name, so send it to the developers only.
 Without a window: `openlink --headless --gather-logs SECONDS`.
 
-## Wi-Fi and USB cable
+## Controller prediction
 
-**Wi-Fi.** The default mode in use today. The headset finds the PC by LAN
+A picture reaches the eyes some 60 ms after the controllers it shows were measured, so SteamVR
+draws them where they are expected to be by then. The desktop app's Tracking page offers two
+ways to expect, and switches between them at once, even in a game:
+
+- **Oculus Link** (default): a 1 to 1 replica of Oculus Link's prediction, measured from Link
+  itself. It hides the latency best, which is what Beat Saber needs, and like Link's it goes a
+  little too far when a fast swing stops or turns.
+- **Precise**: the prediction OpenLink 0.2.0 first came with. It looks less far ahead and allows
+  for the hand slowing down, so controllers stay closer to where the hand really went and barely
+  overshoot, but trail it a little more in fast swings.
+
+## USB cable and Wi-Fi
+
+**Wi-Fi.** Pick "Wi-Fi" in the desktop app and save. The headset finds the PC by LAN
 broadcast; to point it at a specific PC instead, run
 `adb shell setprop debug.openlink.server 192.168.1.10`. For a clean stream:
 
@@ -190,16 +213,18 @@ broadcast; to point it at a specific PC instead, run
   backs off while the network loses or delays video, and the statistics window shows where it
   is holding. Error correction (also on by default) rebuilds the occasional lost packet.
 
-**USB cable.** Pick "USB cable" in the desktop app and save, plug the headset into the PC and
-start the app on it. It tries the cable before it looks on the LAN, in two ways:
+**USB cable.** The default. Plug the headset into the PC and start the app on it. It tries the
+cable before it looks on the LAN, in up to two ways:
 
 - **USB network link** (no developer mode): the app asks Horizon OS for the cable as a network
   link; the headset asks you once to allow it. The PC sees a new network adapter (Windows 11
   has the driver built in; Windows 10 needs the inbox UsbNcm driver bound by hand). Needs a
   Horizon OS version with USB networking for apps (2.4/2.5 and later). If Windows asks whether
   `openlink` may use the new (public) network, allow it.
-- **ADB** (developer mode, USB debugging allowed): the desktop app runs `adb reverse` on every
-  connected headset, if it finds `adb` (`ADB`, `PATH`, then the Android SDK's `platform-tools`).
+- **ADB** (developer mode, USB debugging allowed), only with "ADB fallback" ticked below "USB
+  cable": the desktop app runs `adb reverse` on every connected headset, if it finds `adb`
+  (`ADB`, `PATH`, then the Android SDK's `platform-tools`), and whichever way is up first is
+  used. Unticked, OpenLink never looks for `adb` and only the USB network link connects.
 
 The status line shows which is in use, or what is missing. This mode is wired only: headsets on
 Wi-Fi are ignored.
@@ -208,8 +233,8 @@ Wi-Fi are ignored.
 - Use a USB 3 cable and port. The USB network link reaches hundreds of Mbit/s on USB 3; through
   ADB, its throughput rather than the cable's sets how high the bitrate can go, and USB 2 tops
   out well below the default 200 Mbit/s either way.
-- Once the headset app has connected over Wi-Fi it stays there until it restarts; restart it
-  after switching to the cable.
+- After switching between the modes, the headset app needs 15 seconds without its PC before it
+  looks for it another way; restarting it is quicker.
 
 ## PC hotspot
 
@@ -222,7 +247,7 @@ password (no developer mode needed). The headset remembers it, so afterwards it 
 on that network when the OpenLink app starts. The PC shares its own connection over the
 hotspot, so the headset keeps internet access.
 
-- The hotspot runs only while this mode is saved and the desktop app is open: it stops when
+- The hotspot runs only while this mode is saved and the desktop app runs: it stops when
   the mode changes or the app exits (also on Ctrl+C), and one left behind by a crash is
   stopped the next time the app starts. Headsets on other networks are ignored in this mode.
 - **Windows** uses the Mobile Hotspot (Wi-Fi Direct), which needs the PC connected to some
@@ -342,7 +367,8 @@ machine is signed with that machine's debug key and must be uninstalled first
 Audio differs from Linux because Windows cannot create audio devices without a signed kernel
 driver. OpenLink uses the two virtual devices Steam ships for Remote Play instead: if the
 desktop app's Setup page says they are missing, press **Install** (Windows asks for
-administrator rights once). While SteamVR runs it makes **Steam Streaming Speakers** the default
+administrator rights once). Their driver comes from Windows' driver store or, on PCs where Steam
+never added it there, from the copy that Steam's own installer unpacks. While SteamVR runs it makes **Steam Streaming Speakers** the default
 output, which the app streams to the headset, and **Microphone (Steam Streaming Microphone)** the
 default microphone, which carries the headset's; SteamVR's Audio settings can change either, and
 Windows' own defaults come back when SteamVR exits. Restart SteamVR after installing them. The

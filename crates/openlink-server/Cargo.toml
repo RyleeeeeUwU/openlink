@@ -15,15 +15,24 @@ serde.workspace = true
 log.workspace = true
 env_logger.workspace = true
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+# eframe's own, for the event loop that outlives its window (`gui::run`, `tray`).
+winit = { version = "0.30", default-features = false }
 serde_json = "1.0.154"
 dirs = "7.0.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# The .exe's icon and version details (needs the Windows SDK's rc.exe, which the MSVC toolchain
+# has).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = "0.38"
 libc = "0.2"
 libm = "0.2"
 pipewire = { version = "0.10", features = ["v0_3_49"] }
+# The tray icon (D-Bus, no GTK).
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
 
 [target.'cfg(windows)'.dependencies]
 ash = "0.38"
@@ -39,6 +48,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Media",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -53,6 +63,7 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",

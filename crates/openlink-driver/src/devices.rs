@@ -118,11 +118,11 @@ unsafe extern "C" fn hmd_activate(_this: *mut c_void, id: u32) -> EVRInitError {
         let d = s.display.lock().unwrap().clone();
         // Named as Meta's own driver (Link) names a Quest, so games that check for an Oculus
         // headset find one. SteamVR has no Quest headset render model; Link uses none either.
-        // Except for the capital: SteamVR's settings show motion smoothing as not supported for
-        // a direct mode headset whose tracking system is exactly "oculus" (Link does its own).
-        // Nothing else in SteamVR 2.19.7 depends on that spelling by default (its OpenXR
-        // runtime's "metaUnityPluginCompatibility" does, if set to 1).
-        h.set_string(c, prop::TrackingSystemName_String, "Oculus");
+        // The spelling matters: SteamVR's OpenXR runtime passes this name on to games, and with
+        // "Oculus" ScoreSaber listed the headset as unknown. The price is that SteamVR's
+        // settings show motion smoothing as not supported for a direct mode headset called
+        // exactly "oculus", so the desktop app has the switch (`enable_motion_smoothing`).
+        h.set_string(c, prop::TrackingSystemName_String, "oculus");
         h.set_string(c, prop::ModelNumber_String, hmd_model_number(&d.model));
         h.set_string(c, prop::ManufacturerName_String, "Oculus");
         h.set_string(c, prop::SerialNumber_String, HMD_SERIAL);
@@ -322,6 +322,7 @@ fn set_frame_rates(c: PropertyContainerHandle_t, rates: &[f32]) {
 
 const STEAMVR_SECTION: &CStr = c"steamvr";
 const PREFERRED_REFRESH_RATE: &CStr = c"preferredRefreshRate";
+const MOTION_SMOOTHING: &CStr = c"motionSmoothing";
 
 /// The rate picked in SteamVR's video settings, if any.
 pub fn preferred_refresh_rate() -> Option<f32> {
@@ -333,6 +334,18 @@ pub fn preferred_refresh_rate() -> Option<f32> {
 pub fn set_preferred_refresh_rate(hz: f32) {
     if preferred_refresh_rate().is_none_or(|p| (p - hz).abs() >= 0.5) {
         host().set_setting_f32(STEAMVR_SECTION, PREFERRED_REFRESH_RATE, hz);
+    }
+}
+
+/// Turns SteamVR's own motion smoothing setting on, because the desktop app's was turned on and
+/// SteamVR's settings page does not offer it for our headset (see `hmd_activate`). SteamVR
+/// applies its per-application overrides on top. Never turned off here: SteamVR shares the
+/// setting between headsets, and the driver simply ignores it while the desktop app's is off
+/// (`direct_mode::allow_smoothing`).
+pub fn enable_motion_smoothing() {
+    if host().setting_bool(STEAMVR_SECTION, MOTION_SMOOTHING) != Some(true) {
+        log::info!("turning SteamVR's motion smoothing setting on");
+        host().set_setting_bool(STEAMVR_SECTION, MOTION_SMOOTHING, true);
     }
 }
 

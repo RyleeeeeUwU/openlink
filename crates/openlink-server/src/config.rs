@@ -1,6 +1,6 @@
 //! User settings, persisted as JSON in the platform config dir.
 
-use openlink_protocol::Codec;
+use openlink_protocol::{Codec, DriverSettings, PredictionMode};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -15,8 +15,8 @@ pub enum CodecPreference {
 pub enum ConnectionMode {
     /// Headset reaches the PC over the LAN.
     WiFi,
-    /// USB cable only: the headset link tunnelled over `adb reverse` (`usb.rs`); headsets on
-    /// the LAN are ignored. Applies at once.
+    /// USB cable only: Horizon OS's USB network link, and with [`Settings::usb_adb`] also a tunnel
+    /// over `adb reverse` (`usb.rs`); headsets on the LAN are ignored. Applies on Save, live.
     Usb,
     /// A dedicated Wi-Fi network the PC hosts on one of its own wireless cards (`hotspot`):
     /// the headset joins "OpenLink streaming" and streams to the PC directly, with no router
@@ -128,7 +128,17 @@ pub struct Settings {
     /// so an old value is not carried over either.)
     pub foveation_band_percent: u32,
     pub refresh_rate: f32,
+    /// Let SteamVR's motion smoothing act: a game that cannot keep up runs at half rate, and the
+    /// frames in between are synthesized. Off by default, because it changes how a game that only
+    /// just misses its frames feels. Applies live.
+    pub motion_smoothing: bool,
+    /// How controllers are predicted. Applies live.
+    pub prediction: PredictionMode,
     pub connection: ConnectionMode,
+    /// USB cable mode: also accept a headset through ADB (developer mode) when the USB network
+    /// link does not come up. Off, `adb` is never run for the connection and nothing listens
+    /// for its tunnel. Applies live.
+    pub usb_adb: bool,
     /// Offer an "OpenLink" output device whose sound plays in the headset.
     pub speakers: bool,
     /// Offer an "OpenLink" microphone fed by the headset's.
@@ -166,7 +176,12 @@ impl Default for Settings {
             // fits 90 Hz; a 40% band's 8.9 MP took 10.2 ms and skipped frames).
             foveation_band_percent: 25,
             refresh_rate: 90.0,
-            connection: ConnectionMode::WiFi,
+            motion_smoothing: false,
+            prediction: PredictionMode::OculusLink,
+            // The cable needs no good Wi-Fi, no router and no address, and has the least delay.
+            connection: ConnectionMode::Usb,
+            // The USB network link does the same without developer mode.
+            usb_adb: false,
             speakers: true,
             microphone: true,
             microphone_device: String::new(),
@@ -215,11 +230,16 @@ impl Settings {
                 // Hotspot mode saved where it is not offered (Linux, for now) would ignore
                 // every headset, with no way in the window to switch it back.
                 if s.connection == ConnectionMode::Hotspot && !crate::hotspot::SUPPORTED {
-                    s.connection = ConnectionMode::WiFi;
+                    s.connection = Settings::default().connection;
                 }
                 s
             })
             .unwrap_or_default()
+    }
+
+    /// The part of them the SteamVR driver carries out.
+    pub fn driver(&self) -> DriverSettings {
+        DriverSettings { prediction: self.prediction, motion_smoothing: self.motion_smoothing }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -268,5 +288,30 @@ mod tests {
     fn old_settings_without_a_theme_are_dark() {
         let settings: super::Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.theme, super::Theme::Dark);
+    }
+
+    /// What the first start of a new installation gets.
+    #[test]
+    fn a_new_installation_streams_over_the_usb_network_link() {
+        let settings = super::Settings::default();
+        assert_eq!(settings.connection, super::ConnectionMode::Usb);
+        assert!(!settings.usb_adb);
+    }
+
+    /// Also what settings saved by an older version get, which had neither.
+    #[test]
+    fn motion_smoothing_is_off_and_prediction_is_links_by_default() {
+        for settings in [super::Settings::default(), serde_json::from_str("{}").unwrap()] {
+            assert_eq!(settings.driver(), openlink_protocol::DriverSettings::default());
+            assert!(!settings.motion_smoothing);
+            assert_eq!(settings.prediction, super::PredictionMode::OculusLink);
+        }
+    }
+
+    /// A saved choice survives the change of the default.
+    #[test]
+    fn a_saved_connection_is_kept() {
+        let settings: super::Settings = serde_json::from_str(r#"{"connection":"WiFi"}"#).unwrap();
+        assert_eq!(settings.connection, super::ConnectionMode::WiFi);
     }
 }

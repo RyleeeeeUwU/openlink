@@ -32,7 +32,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: [u8; 4] = *b"OLNK";
 /// Bumped on any incompatible change to a message below.
-pub const PROTOCOL_VERSION: u16 = 20;
+pub const PROTOCOL_VERSION: u16 = 22;
 
 /// [`HeadsetInfo::high_refresh_rates`] by model name, for the headset to probe before it has a
 /// `HeadsetInfo`.
@@ -531,6 +531,9 @@ pub struct StreamConfig {
     pub speakers: bool,
     /// The server wants the headset's microphone ([`audio::Stream::Microphone`]).
     pub microphone: bool,
+    /// The headset is on the PC's own hotspot rather than a router's Wi-Fi, which it cannot
+    /// tell by itself: for its status screen.
+    pub hotspot: bool,
 }
 
 impl StreamConfig {
@@ -691,6 +694,30 @@ pub enum ToDriver {
     },
     /// The headset's boundary, given to SteamVR as its play area.
     PlayArea(PlayArea),
+    /// The desktop app's settings that the driver carries out. Sent again with every heartbeat
+    /// of the driver's, so a lost datagram or a restarted SteamVR does not matter.
+    Settings(DriverSettings),
+}
+
+/// See [`ToDriver::Settings`]. The defaults are what the driver does until it is told.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverSettings {
+    pub prediction: PredictionMode,
+    /// Whether SteamVR's motion smoothing may act at all. Off, the driver ignores SteamVR's
+    /// setting for it (on by default there); on, it follows SteamVR's choice for each game.
+    pub motion_smoothing: bool,
+}
+
+/// How the driver has controllers carried on from their last measurement to the moment the user
+/// sees them. The head is not affected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PredictionMode {
+    /// As Meta's Link does (`openlink-tracking`'s `swing.rs`).
+    #[default]
+    OculusLink,
+    /// As the first 0.2.0 release did: a shorter way, along the arc of the swing, braking with
+    /// the hand (`precise.rs`).
+    Precise,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

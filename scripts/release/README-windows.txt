@@ -10,8 +10,8 @@ Needs
   RX 6800, NVIDIA RTX 4060 with driver 596.49). Intel is not tested yet.
 - Steam with SteamVR installed.
 - The OpenLink app on the headset (openlink-quest.apk, see "On the headset" below).
-- PC and headset on the same network: PC on Ethernet, headset on 5 or 6 GHz Wi-Fi is best.
-  Or a USB cable, or the PC's own hotspot (both chosen in the app).
+- A USB 3 cable between PC and headset. Or both on the same network (PC on Ethernet, headset
+  on 5 or 6 GHz Wi-Fi), or the PC's own hotspot: choose either on the app's Connection page.
 
 On the PC, once
 ---------------
@@ -26,7 +26,8 @@ On the PC, once
 Every time
 ----------
 1. Start openlink.exe (the desktop app).
-2. Start the OpenLink app on the headset. It finds the PC by itself.
+2. Plug the headset in and start the OpenLink app on it. It says that it is waiting for a
+   connection, asks once to use the USB network, and finds the PC by itself.
 3. Start SteamVR from Steam, then a game.
 
 On the headset, once
@@ -46,5 +47,10 @@ your Steam account name, so send it to the OpenLink developers only.
 
 Notes
 -----
+- Closing the window keeps OpenLink running in the system tray (next to the clock). Click its icon to
+  open the window again; right-click it and pick "Quit OpenLink" to end it.
+- USB does not connect? Windows 10 may lack the driver for the headset's USB network link. If
+  the headset is in developer mode, tick "ADB fallback" on the Connection page instead.
+- Controllers overshoot too much for your taste? Try "Precise" on the Tracking page.
 - The desktop app, the driver and the headset app must come from the same release: after
   updating, install the driver again on the Setup page and reinstall the APK.

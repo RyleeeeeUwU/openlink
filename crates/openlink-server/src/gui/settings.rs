@@ -1,4 +1,4 @@
-//! The settings pages: video, audio and connection. They edit the draft, which the bar at the
+//! The settings pages: video, audio, tracking and connection. They edit the draft, which the bar at the
 //! bottom of the window saves.
 
 use super::widgets::{card, copy_button, divider, meter, rich_text, setting, toggle};
@@ -6,7 +6,7 @@ use super::App;
 use crate::config::{CodecPreference, ConnectionMode, HotspotBand};
 use crate::session::Status;
 use eframe::egui::{self, RichText};
-use openlink_protocol::Codec;
+use openlink_protocol::{Codec, PredictionMode};
 
 const CENTER_DETAILS: &str =
     "Streamed detail at the center of view, relative to what SteamVR renders at its 100% (the panel \
@@ -23,6 +23,14 @@ const REFRESH_DETAILS: &str =
     "Follows the refresh rate in SteamVR's video settings, and the other way round. Quest 3 on Horizon OS \
      v2.7 or later also runs at 144, 165 and 207 Hz, and at 240 Hz in developer mode with display scaling on. \
      The stream uses the closest rate the headset currently accepts.";
+const SMOOTHING_DETAILS: &str =
+    "Holds a game that cannot keep up at half the headset's refresh rate and fills in every other frame from \
+     the motion in its last two. Fast objects can show small distortions around their edges. SteamVR's own \
+     settings show it as not supported for this headset, so it is switched here. While it is on, choices made \
+     for single games in SteamVR apply; off, it is off for every game.";
+const ADB_DETAILS: &str =
+    "Unticked, OpenLink connects over the USB network link only and never runs adb for the connection. \
+     Leave it unticked unless the cable does not connect without it.";
 const BAND_DETAILS: &str =
     "6 GHz (Wi-Fi 6E) is the quietest band, but needs a 6E card in the PC and a Quest 3 or 3S, and reaches \
      less far through walls. If the card is also connected to a router, it may only host on the router's band.";
@@ -58,11 +66,30 @@ fn codec_label(c: CodecPreference) -> &'static str {
     }
 }
 
+/// One of several exclusive choices, with a line about it below.
+fn choice<T: PartialEq>(ui: &mut egui::Ui, current: &mut T, value: T, name: &str, help: &str) {
+    ui.radio_value(current, value, name);
+    indented(ui, |ui| help_line(ui, help));
+    ui.add_space(4.0);
+}
+
+/// Lines `body` up with the text of the radio button or checkbox above it.
+fn indented(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    let left = (ui.spacing().icon_width + ui.spacing().icon_spacing) as i8;
+    egui::Frame::new().inner_margin(egui::Margin { left, ..Default::default() }).show(ui, body);
+}
+
+fn help_line(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).small().weak()).wrap());
+}
+
 impl App {
     pub(super) fn video_page(&mut self, ui: &mut egui::Ui, st: &Status) {
         let headset = st.headset.as_ref().map(|h| &h.info);
         card(ui, |ui| {
             self.refresh_rate(ui, headset);
+            divider(ui);
+            self.motion_smoothing(ui);
             divider(ui);
             let d = &mut self.draft;
             let mut help = String::from("How sharp the middle of the picture is.");
@@ -194,6 +221,52 @@ impl App {
         }
     }
 
+    /// Saved at once, like the refresh rate, so its effect on a running game can be compared.
+    fn motion_smoothing(&mut self, ui: &mut egui::Ui) {
+        let help = "Fills in frames when a game is too slow. Applies right away.";
+        let mut on = self.draft.motion_smoothing;
+        setting(ui, "Motion smoothing", help, SMOOTHING_DETAILS, |ui| {
+            toggle(ui, &mut on);
+        });
+        if on != self.draft.motion_smoothing {
+            self.draft.motion_smoothing = on;
+            self.save_now(|s| s.motion_smoothing = on);
+        }
+    }
+
+    /// How controllers are predicted. Saved at once: the way to choose is to try both in a game.
+    pub(super) fn tracking_page(&mut self, ui: &mut egui::Ui) {
+        let mut picked = self.draft.prediction;
+        card(ui, |ui| {
+            ui.label("Controller prediction");
+            help_line(
+                ui,
+                "The picture takes a moment to reach your eyes, so controllers are shown where they are about to \
+                 be. Applies right away.",
+            );
+            ui.add_space(6.0);
+            choice(
+                ui,
+                &mut picked,
+                PredictionMode::OculusLink,
+                "Oculus Link",
+                "A 1 to 1 replica of Oculus Link's predictions. Better for Beat Saber and low latency predictions.",
+            );
+            choice(
+                ui,
+                &mut picked,
+                PredictionMode::Precise,
+                "Precise",
+                "More accurate and less prone to overshooting: controllers stop where your hands stop, but follow \
+                 fast swings a little later.",
+            );
+        });
+        if picked != self.draft.prediction {
+            self.draft.prediction = picked;
+            self.save_now(|s| s.prediction = picked);
+        }
+    }
+
     pub(super) fn audio_page(&mut self, ui: &mut egui::Ui, st: &Status) {
         self.meters.update(st.audio.levels.take());
         let d = &mut self.draft;
@@ -235,33 +308,41 @@ impl App {
 
     pub(super) fn connection_page(&mut self, ui: &mut egui::Ui, st: &Status) {
         card(ui, |ui| {
-            let mode = &mut self.draft.connection;
-            let mut choice = |ui: &mut egui::Ui, value, name: &str, help: &str| {
-                ui.radio_value(mode, value, name);
-                let left = (ui.spacing().icon_width + ui.spacing().icon_spacing) as i8;
-                egui::Frame::new().inner_margin(egui::Margin { left, ..Default::default() }).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(help).small().weak()).wrap());
-                });
-                ui.add_space(4.0);
-            };
+            let d = &mut self.draft;
             choice(
                 ui,
-                ConnectionMode::WiFi,
-                "Wi-Fi",
-                "PC and headset are on the same network. Works best with the PC wired to the router.",
-            );
-            choice(
-                ui,
+                &mut d.connection,
                 ConnectionMode::Usb,
                 "USB cable",
                 "The headset streams over its cable only, and asks once for permission.",
             );
+            indented(ui, |ui| {
+                ui.add_enabled_ui(d.connection == ConnectionMode::Usb, |ui| {
+                    ui.checkbox(&mut d.usb_adb, "ADB fallback").on_hover_text(ADB_DETAILS);
+                    indented(ui, |ui| {
+                        help_line(
+                            ui,
+                            "Also connects through ADB when the USB network link does not come up. Needs \
+                             developer mode on the headset and adb on this PC.",
+                        );
+                    });
+                });
+            });
+            ui.add_space(4.0);
+            choice(
+                ui,
+                &mut d.connection,
+                ConnectionMode::WiFi,
+                "Wi-Fi",
+                "PC and headset are on the same network. Works best with the PC wired to the router.",
+            );
             if crate::hotspot::SUPPORTED {
                 choice(
                     ui,
+                    &mut d.connection,
                     ConnectionMode::Hotspot,
                     "PC hotspot",
-                    "No router needed: the PC makes its own Wi-Fi network for the headset while OpenLink is open.",
+                    "No router needed: the PC makes its own Wi-Fi network for the headset while OpenLink runs.",
                 );
             }
         });

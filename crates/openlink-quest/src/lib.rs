@@ -11,6 +11,7 @@ mod egl;
 mod logcat;
 mod play_space;
 mod render;
+mod status;
 mod tracking;
 mod usb_net;
 

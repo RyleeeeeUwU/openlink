@@ -93,6 +93,11 @@ snaps back. That is the floppy-saber feel.
    60% of the photon latency) had "perfect form", went slightly too far and grew with the latency.
    What a saber lags behind the hand is therefore the pipeline's own latency beyond those 59 ms.
    Prediction must not be stretched to hide that; the pipeline has to get shorter.
+   This is the "Oculus Link" setting on the desktop app's Tracking page, and the default.
+   The other one, "Precise", is that very predictor of the first 0.2.0, kept as it was
+   (`openlink-tracking`'s `PreciseSwingPredictor`) for those who prefer controllers that barely
+   overshoot to controllers that hide the latency. The driver runs only the chosen one,
+   and a switch applies to the next sample.
    Judged on a headset, after the same recording had been made over OpenLink: "seems perfect now".
    The first of those (10 minutes, 90 Hz) had Link's straight line and point, but went on for
    57.5 ms instead of 59.3; with the ages of samples and velocities measured in it, the second
@@ -120,7 +125,7 @@ identical for Quest 2, Touch Plus and Touch Pro). The driver converts with
 linear velocity (`v + ω × r`).
 
 Names follow Meta's own driver (Link), which games look for: the HMD is tracking system
-`Oculus` (Link's is `oculus`, for which SteamVR's settings refuse motion smoothing; see
+`oculus` (in that spelling, although SteamVR's settings then refuse motion smoothing; see
 [Motion smoothing](#motion-smoothing-the-drivers-and-the-servers-job)), manufacturer `Oculus`, model `Miramar` for a Quest 2 (Link uses the code name) and the
 runtime's system name otherwise ("Meta Quest 3"); controllers are "Meta Quest 3 (Left
 Controller)" and so on, with the matching render model. Which controllers a hand holds comes
@@ -483,8 +488,17 @@ a driver in direct mode it offers the setting and hands the user's choice to the
 SteamVR 2.19.7, the mock headset at 90 Hz and a test application with a set frame time:
 
 - **The setting** shows as not supported for a direct mode headset whose
-  `Prop_TrackingSystemName_String` is exactly `oculus`. Hence `Oculus`. A game that compares the
-  name case-sensitively would no longer take the headset for an Oculus; none is known so far.
+  `Prop_TrackingSystemName_String` is exactly `oculus`, as ours is. Only the settings page
+  (global and per application) checks that; the setting itself works. The headset was called
+  `Oculus` for a while to get the switch back, but the name also reaches games: SteamVR's OpenXR
+  runtime calls the system `SteamVR/OpenXR : <name>`. ScoreSaber's server recognised a Quest 3
+  from `... : oculus` but showed `Unknown` for `... : Oculus`, although its mod sent the model
+  (`Oculus:Meta Quest 3`) both times. So the desktop app's Video page has the switch. It is
+  OpenLink's own setting and off by default, where SteamVR's is on by default: the driver gets it
+  with the other settings (`ToDriver::Settings`, sent on every change and with each heartbeat)
+  and, while it is off, treats SteamVR's flags as unset. Switching it on also sets SteamVR's,
+  without which its flags never come (the driver does that, as an application may not write
+  `steamvr` settings); switching it off leaves SteamVR's alone.
 - **Pacing is not SteamVR's.** The throttle count the driver reports in `GetFrameTiming` is only
   recorded: a 5 ms game went on at 90 fps. But SteamVR gives the game its next poses once
   `PostPresent` returns, so the driver holds that (`hold_game`).
@@ -641,7 +655,7 @@ burst, or a reader that paused) is dropped in one go.
 
 | Side | Linux | Windows | Quest |
 |---|---|---|---|
-| Devices | PipeWire streams with `media.class` `Audio/Sink` and `Audio/Source` ("OpenLink"), created while a headset is connected | User mode cannot create endpoints, so Steam's signed virtual drivers are used: the GUI creates their root devices from the driver store (`audio/install.rs`, elevated). WASAPI loopback-captures the default output device (followed when it changes), and the microphone is rendered into "Steam Streaming Microphone" (or a device named in the settings). The SteamVR driver names "Steam Streaming Speakers" and Steam Streaming Microphone's input as the HMD's audio devices (`Prop_Audio_Default*DeviceId_String`), so SteamVR makes them the defaults while it runs. Steam Streaming Microphone's input defaults to +30 dB, which hard-clipped the headset's voice; the server holds it at 0 dB or below | n/a |
+| Devices | PipeWire streams with `media.class` `Audio/Sink` and `Audio/Source` ("OpenLink"), created while a headset is connected | User mode cannot create endpoints, so Steam's signed virtual drivers are used: the GUI creates their root devices (`audio/install.rs`, elevated) from the driver store or, where Steam never staged its drivers there, from the signed copies its service unpacks to `Common Files\Steam\drivers`. WASAPI loopback-captures the default output device (followed when it changes), and the microphone is rendered into "Steam Streaming Microphone" (or a device named in the settings). The SteamVR driver names "Steam Streaming Speakers" and Steam Streaming Microphone's input as the HMD's audio devices (`Prop_Audio_Default*DeviceId_String`), so SteamVR makes them the defaults while it runs. Steam Streaming Microphone's input defaults to +30 dB, which hard-clipped the headset's voice; the server holds it at 0 dB or below | n/a |
 | I/O | process callbacks feed `audio::Bridge` | a 2 ms polling loop (with `timeBeginPeriod(1)` while streaming) feeds the same `Bridge`; WASAPI converts to 48 kHz s16 | AAudio low-latency streams; mic with the voice-communication preset (echo cancellation) |
 
 The devices follow the headset: they appear when it connects and the server's settings enable
@@ -651,7 +665,9 @@ and reopens them if Android closes them (headphones plugged in).
 
 ## Wired connection
 
-Two paths over the cable, tried in this order by the headset app before LAN discovery. Both end
+The default connection. Two paths over the cable, tried in this order by the headset app before
+LAN discovery; the second only works if the PC offers it, which takes the "ADB fallback" setting
+(off by default: then the PC neither looks for `adb` nor listens for its tunnel). Both end
 in a relay on the PC (`server/src/usb.rs`, only in "USB cable" mode) that forwards the headset's
 datagrams into the session from a loopback UDP socket of its own, so the session sees a headset
 at a loopback address and runs unchanged; in this mode it drops datagrams from anywhere else, so
@@ -697,6 +713,37 @@ client ──UDP loopback── headset relay ══TCP (adb reverse, port 9757)
 `mock-headset --usb-network IFINDEX` stands in for the NCM path on any interface with an IPv6
 link-local address (multicast loops back), and `mock-headset --usb` for the ADB path minus adb.
 
+## The desktop app without its window
+
+Closing the window does not end the server: it goes on in the system tray (`server/src/tray/`)
+until "Quit OpenLink" is picked there. `gui::run` keeps one winit event loop for the life of the
+process, with eframe's window on it or, between windows, a handler that only waits to be woken.
+The window is destroyed rather than hidden, as Wayland cannot hide one, and so nothing is drawn
+and its GPU memory is free while a game runs (some 60 MB less in all on Windows). What it showed (`App`: page,
+unsaved edits) outlives it. The loop has to be served even without a window: Windows
+programs that broadcast a message wait for every top-level window to answer.
+
+- **Windows**: `Shell_NotifyIcon` on a thread with a hidden window of its own, added again when
+  Explorer restarts (`TaskbarCreated`).
+- **Linux**: a StatusNotifierItem over D-Bus (`ksni`, no GTK). GNOME has no tray without the
+  AppIndicator extension; as long as nothing shows the icon, closing the window quits.
+- **Started again** while it runs: the second process asks the first over loopback UDP 9761 to
+  show its window, and ends.
+
+## The headset app without a PC
+
+`start_client` in `quest/src/app.rs` looks for a PC (USB network link, ADB tunnel, LAN), streams
+with the one that answers and, once that has been silent for 15 s (`Client::give_up_after`),
+drops everything the connection had and looks again, by every way there is. Until those 15 s are
+over the last picture stays, as a short dropout should not throw the user out of the game. The
+server is never silent while connected: it answers clock pings several times a second.
+
+While there is no PC, `quest/src/status.rs` shows what the app is doing as a quad layer 2 m
+ahead, which only follows the user after a clear turn or a few steps. The text is drawn once per
+change by `android.graphics` through JNI. "Connecting over ..." stays for 1.5 s at least, or
+until the first picture, or nobody could read it. From the first picture on the layer and its
+swapchain are gone, and a streaming frame is submitted exactly as before.
+
 ## PC hotspot
 
 The third connection mode makes the PC the access point (`server/src/hotspot/`): a network of
@@ -716,7 +763,7 @@ it itself through `WifiNetworkSpecifier`, which needs the password on the headse
   network from the "Wi-Fi Direct Virtual Adapter" that comes up. Windows' no-clients timeout
   (5 minutes) is disabled while it runs.
 - **Linux** (not working yet, so not offered: `hotspot::SUPPORTED` is false there, the option
-  is hidden and a saved hotspot mode loads as Wi-Fi): a NetworkManager AP connection with
+  is hidden and a saved hotspot mode loads as the default one): a NetworkManager AP connection with
   `ipv4.method shared` (10.42.0.0/24 by default), created on start and deleted on stop.
   NetworkManager's band setting has no 6 GHz. The backend stays built so a hotspot left by an
   older version is still taken down at start.
@@ -724,7 +771,7 @@ it itself through `WifiNetworkSpecifier`, which needs the password on the headse
   networks (loopback stays allowed for `mock-headset`), so a headset still on the home network
   does not quietly stream through the router.
 - **Never left running**: the service stops the hotspot when the mode changes, when the app
-  closes (the service is dropped after the window), and on Ctrl+C or SIGINT/SIGTERM (a console
+  is quit (the service is dropped after the window and tray), and on Ctrl+C or SIGINT/SIGTERM (a console
   control handler on Windows, a signal handler on Linux). A marker file in the config dir holds
   what is needed to undo it (on older Windows, the replaced settings), so a crash's hotspot is
   stopped at the next start.

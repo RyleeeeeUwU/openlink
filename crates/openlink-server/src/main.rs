@@ -1,6 +1,7 @@
 //! `openlink`: the desktop app.
 //!
-//! Runs the headset session in the background and shows a settings/status window.
+//! Runs the headset session in the background and shows a settings/status window. Closing the
+//! window leaves it running in the system tray (see [`tray`]).
 //! `openlink --headless` runs the session without a window (for servers or debugging).
 //! While a headset is connected, its audio reaches the PC (see [`audio`]).
 //! `openlink --dump-video PATH` also writes every encoded frame to PATH as raw H.265.
@@ -27,6 +28,7 @@ mod session;
 mod setup;
 mod stats;
 mod stats_window;
+mod tray;
 #[cfg(target_os = "linux")]
 mod steamvr_gpu;
 mod usb;
@@ -81,6 +83,11 @@ fn main() {
         }
         return;
     }
+    // Started again from its shortcut while it runs in the background: that one shows itself.
+    if args.len() == 1 && tray::show_running() {
+        log::info!("OpenLink is already running: its window was brought up");
+        return;
+    }
     let settings = Arc::new(Mutex::new(Settings::load()));
     let status = Arc::new(Mutex::new(Status::default()));
 
@@ -88,7 +95,7 @@ fn main() {
         Ok(s) => Some(s),
         Err(e) => {
             let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
-                format!("OpenLink is probably already running: its network ports are in use. Close the other one and start this again. ({e})")
+                format!("OpenLink is probably already running: its network ports are in use. Quit the other one (it may be in the system tray) and start this again. ({e})")
             } else {
                 format!("Cannot open the network ports: {e}")
             };
@@ -153,12 +160,13 @@ fn main() {
         }
     }
 
-    if let Err(e) = gui::run(status, settings, log_capture.clone()) {
+    // Without a session there is nothing worth keeping in the background.
+    if let Err(e) = gui::run(status, settings, log_capture.clone(), session.is_some()) {
         log::error!("GUI failed: {e}");
     }
-    // Logs being gathered when the window closed are packed, not lost.
+    // Logs being gathered when OpenLink was quit are packed, not lost.
     log_capture.finish_on_exit();
-    // The window is closed: OpenLink's hotspot goes with it.
+    // OpenLink ends here, and its hotspot with it.
     drop(hotspot);
     drop(session);
 }

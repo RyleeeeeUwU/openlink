@@ -8,8 +8,11 @@ use crate::host::host;
 use crate::presence::Presence;
 use crate::ovr::{k_unTrackedDeviceIndexInvalid, prop, DriverPose_t};
 use crate::state::{display_cache, shared, DisplayConfig};
-use openlink_protocol::{self as proto, time::monotonic_ns, FromDriver, Hand, ToDriver};
-use openlink_tracking::{controller_raw_from_grip, straight_point, to_driver_pose, ControllerModel, SwingPredictor};
+use openlink_protocol::{self as proto, time::monotonic_ns, DriverSettings, FromDriver, Hand, PredictionMode, ToDriver};
+use openlink_tracking::{
+    controller_raw_from_grip, straight_point, to_driver_pose, ControllerModel, PreciseSwingPredictor, SwingPredictor,
+    PRECISE_PHOTON_SHARE,
+};
 use openlink_protocol::net::CloneSocket;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,11 +66,26 @@ impl Drop for Link {
     }
 }
 
+/// One controller's predictors: the one of the prediction mode in use, and the other at rest.
+#[derive(Default)]
+struct Swing {
+    link: SwingPredictor,
+    precise: PreciseSwingPredictor,
+}
+
+impl Swing {
+    fn reset(&mut self) {
+        self.link.reset();
+        self.precise.reset();
+    }
+}
+
 fn run(socket: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; 2048];
     let mut last_tracking: Option<Instant> = None;
     let mut presence: [Presence; 2] = Default::default();
-    let mut swings: [SwingPredictor; 2] = Default::default();
+    let mut swings: [Swing; 2] = Default::default();
+    let mut settings = DriverSettings::default();
     let mut last_heartbeat = Instant::now() - HEARTBEAT_EVERY;
     #[cfg(any(target_os = "linux", windows))]
     let mut stats = crate::stats::Sampler::default();
@@ -85,7 +103,7 @@ fn run(socket: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool>) {
         match socket.recv_from(&mut buf) {
             Ok((n, from)) if from.ip().is_loopback() => {
                 match proto::decode::<ToDriver>(&buf[..n]) {
-                    Ok(msg) => handle(msg, &mut last_tracking, &mut presence, &mut swings),
+                    Ok(msg) => handle(msg, &mut last_tracking, &mut presence, &mut swings, &mut settings),
                     Err(e) => log::warn!("bad datagram from server: {e}"),
                 }
             }
@@ -106,7 +124,7 @@ fn run(socket: UdpSocket, server: SocketAddr, stop: Arc<AtomicBool>) {
             last_tracking = None;
             shared().tracking_active.store(false, Ordering::Release);
             presence.iter_mut().for_each(Presence::reset);
-            swings.iter_mut().for_each(SwingPredictor::reset);
+            swings.iter_mut().for_each(Swing::reset);
             report_disconnected();
         }
     }
@@ -119,7 +137,8 @@ fn handle(
     msg: ToDriver,
     last_tracking: &mut Option<Instant>,
     presence: &mut [Presence; 2],
-    swings: &mut [SwingPredictor; 2],
+    swings: &mut [Swing; 2],
+    settings: &mut DriverSettings,
 ) {
     let s = shared();
     match msg {
@@ -176,7 +195,7 @@ fn handle(
         ToDriver::HeadsetDisconnected => {
             *last_tracking = None;
             presence.iter_mut().for_each(Presence::reset);
-            swings.iter_mut().for_each(SwingPredictor::reset);
+            swings.iter_mut().for_each(Swing::reset);
             s.tracking_active.store(false, Ordering::Release);
             report_disconnected();
         }
@@ -224,14 +243,29 @@ fn handle(
                             &s.prediction,
                         );
                         presence.seen(&st, &c.input, Instant::now());
-                        // SteamVR carries the motion on for as long as the game asks. Calling the
-                        // sample older makes that as long as Link does, and giving the pose at
-                        // Link's point of the controller makes the same point go straight (see
-                        // `SwingPredictor`).
                         let photons_s = s.photon_latency_us.load(Ordering::Acquire) as f64 * 1e-6;
-                        let predicted = swing.predict(&st, sample.sample_time_ns, s.frame_period_s(), photons_s);
-                        let point = straight_point(model[hand as usize], hand);
-                        h.pose_updated(id, &to_ovr_pose_from(&predicted, point));
+                        match settings.prediction {
+                            // SteamVR carries the motion on for as long as the game asks. Calling
+                            // the sample older makes that as long as Link does, and giving the
+                            // pose at Link's point of the controller makes the same point go
+                            // straight (see `SwingPredictor`).
+                            PredictionMode::OculusLink => {
+                                let predicted =
+                                    swing.link.predict(&st, sample.sample_time_ns, s.frame_period_s(), photons_s);
+                                let point = straight_point(model[hand as usize], hand);
+                                h.pose_updated(id, &to_ovr_pose_from(&predicted, point));
+                            }
+                            // Exactly what the first 0.2.0 did. SteamVR carries the pose about a
+                            // frame and a half, which is what the velocities are made for.
+                            PredictionMode::Precise => {
+                                let rate = s.display.lock().unwrap().refresh_rate;
+                                let steamvr_s = 1.5 / f64::from(rate.clamp(30.0, 240.0));
+                                let horizon_s = PRECISE_PHOTON_SHARE * photons_s;
+                                let predicted =
+                                    swing.precise.predict(&st, sample.sample_time_ns, horizon_s, steamvr_s);
+                                h.pose_updated(id, &to_ovr_pose(&predicted));
+                            }
+                        }
                         if let Some(handles) = &handles {
                             devices::update_inputs(handles, &c.input, st.time_offset_s);
                         }
@@ -276,6 +310,22 @@ fn handle(
                     log::info!("pacing vsync to the headset display: {:.4} Hz", 1e9 / period_ns as f64);
                 }
             }
+        }
+        ToDriver::Settings(new) => {
+            // Repeated twice a second: nothing below runs unless something changed.
+            if new.prediction != settings.prediction {
+                log::info!("controller prediction: {:?}", new.prediction);
+                swings.iter_mut().for_each(Swing::reset);
+            }
+            if new.motion_smoothing != settings.motion_smoothing {
+                log::info!("motion smoothing turned {} in the desktop app", if new.motion_smoothing { "on" } else { "off" });
+                #[cfg(any(target_os = "linux", windows))]
+                crate::direct_mode::allow_smoothing(new.motion_smoothing);
+                if new.motion_smoothing {
+                    devices::enable_motion_smoothing();
+                }
+            }
+            *settings = new;
         }
         ToDriver::PlayArea(area) => crate::chaperone::update(area),
         ToDriver::Battery(b) => {

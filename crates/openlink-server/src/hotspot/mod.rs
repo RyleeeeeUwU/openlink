@@ -114,7 +114,7 @@ pub struct Config {
 }
 
 /// Whether hotspot mode is offered here. Windows only for now: the Linux backend does not work
-/// yet. Elsewhere the option is hidden, a saved hotspot mode loads as Wi-Fi, and the service
+/// yet. Elsewhere the option is hidden, a saved hotspot mode loads as the default one, and the service
 /// never starts a hotspot.
 pub const SUPPORTED: bool = cfg!(windows);
 

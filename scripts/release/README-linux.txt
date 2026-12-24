@@ -10,8 +10,8 @@ Needs
 - PipeWire (for the headset's speakers and microphone).
 - Steam with SteamVR installed.
 - The OpenLink app on the headset (openlink-quest.apk, see "On the headset" below).
-- PC and headset on the same network: PC on Ethernet, headset on 5 or 6 GHz Wi-Fi is best.
-  Or a USB cable ("USB cable" in the app).
+- A USB 3 cable between PC and headset. Or both on the same network (PC on Ethernet, headset
+  on 5 or 6 GHz Wi-Fi): choose "Wi-Fi" on the app's Connection page.
 
 On the PC, once
 ---------------
@@ -23,7 +23,9 @@ On the PC, once
 Every time
 ----------
 1. Start ./openlink (the desktop app).
-2. Start the OpenLink app on the headset. It finds the PC by itself; the app shows "connected".
+2. Plug the headset in and start the OpenLink app on it. It says that it is waiting for a
+   connection, asks once to use the USB network, and finds the PC by itself; the desktop app
+   then shows "connected".
 3. Start SteamVR from Steam, then a game.
 
 On the headset, once
@@ -53,6 +55,13 @@ your Steam account name, so send it to the OpenLink developers only.
 
 Notes
 -----
+- Closing the window keeps OpenLink running in the system tray. Click its icon to
+  open the window again; right-click it and pick "Quit OpenLink" to end it.
+  GNOME needs the AppIndicator extension for that; on a desktop without a tray, closing the
+  window quits OpenLink.
+- USB does not connect, and the headset is in developer mode? Tick "ADB fallback" on the
+  Connection page.
+- Controllers overshoot too much for your taste? Try "Precise" on the Tracking page.
 - The desktop app, the driver and the headset app must come from the same release: after
   updating, install the driver again (Setup page or ./install-driver.sh) and reinstall the APK.
 - Laptops with two GPUs: if SteamVR's dashboard is invisible, the desktop app says how to

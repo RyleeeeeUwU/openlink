@@ -54,7 +54,7 @@ pub struct Status {
     pub headset: Option<HeadsetStatus>,
     pub last_error: Option<String>,
     pub audio: AudioStatus,
-    /// USB cable mode's state (adb, tunnel); `None` in Wi-Fi mode.
+    /// USB cable mode's state (network link, and ADB if allowed); `None` in the other modes.
     pub usb: Option<String>,
     /// How a headset on the cable is connected, while one is.
     pub usb_link: Option<UsbLink>,
@@ -428,6 +428,7 @@ fn stream_config(settings: &Settings, info: &HeadsetInfo) -> StreamConfig {
         bitrate_bps: settings.bitrate_mbps as u64 * 1_000_000,
         speakers: settings.speakers,
         microphone: settings.microphone,
+        hotspot: settings.connection == ConnectionMode::Hotspot,
     }
 }
 
@@ -953,6 +954,7 @@ fn driver_loop(shared: &Shared, sock: UdpSocket, headset_sock: UdpSocket) {
     let mut buf = [0u8; 2048];
     let mut last_heartbeat: Option<Instant> = None;
     let mut mismatch: Option<(Instant, u16)> = None;
+    let mut sent_settings = None;
 
     while !shared.stop.load(Ordering::Acquire) {
         let alive = last_heartbeat.is_some_and(|t| t.elapsed() < DRIVER_TIMEOUT);
@@ -960,6 +962,12 @@ fn driver_loop(shared: &Shared, sock: UdpSocket, headset_sock: UdpSocket) {
             let mut st = shared.status.lock().unwrap();
             st.driver_connected = alive;
             st.driver_mismatch = mismatch.filter(|(t, _)| t.elapsed() < DRIVER_TIMEOUT).map(|(_, peer)| peer);
+        }
+        // At once when something changed; the heartbeat below repeats it.
+        let settings = shared.settings.lock().unwrap().driver();
+        if alive && sent_settings != Some(settings) {
+            to_driver(&sock, &ToDriver::Settings(settings));
+            sent_settings = Some(settings);
         }
 
         let msg = match sock.recv_from(&mut buf) {
@@ -988,6 +996,7 @@ fn driver_loop(shared: &Shared, sock: UdpSocket, headset_sock: UdpSocket) {
                     }
                 }
                 last_heartbeat = Some(Instant::now());
+                to_driver(&sock, &ToDriver::Settings(settings));
             }
             Ok(FromDriver::RefreshRate { hz }) => {
                 // Saved like a rate picked in the window; the headset loop applies it.

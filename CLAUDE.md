@@ -87,6 +87,11 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   Setup, `settings.rs` the settings pages, `widgets.rs` the building blocks (use `notice` for
   warnings: text in backticks becomes a copyable command). `setup.rs` checks what is installed and
   installs the driver; test it with `VR_PATHREG_OVERRIDE` naming a copy of `openvrpaths.vrpath`.
+- **Tray** (`server/src/tray/`): closing the window destroys it but keeps the server running;
+  only the tray icon's "Quit OpenLink" ends it (closing does where there is no tray). `gui::run`
+  owns the winit event loop, which outlives its windows. End the waiting loop from `user_event`,
+  not `about_to_wait`: winit on Windows would sleep once more first. A second start shows the
+  running one's window over loopback UDP 9761.
 - **Protocol crate** (`openlink-protocol`) is shared by all three. Control messages are
   `[MAGIC][PROTOCOL_VERSION][postcard]`; video (`OLVD`) and audio (`OLAU`) have their own
   datagram framing on the same headset socket, so receivers check `video::is_video` /
@@ -128,22 +133,30 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
 - **Motion smoothing**: SteamVR only passes the setting to a direct mode driver. The driver
   (`smoothing.rs`, `direct_mode.rs`) holds a slow game at half rate in `PostPresent` and resends
   its last frame for the vsyncs it misses; the server synthesizes those (`video/motion.rs`).
-  Keep the HMD's tracking system name `Oculus`: SteamVR disables the setting for `oculus`.
+  Keep the HMD's tracking system name `oculus`, although SteamVR's settings page then hides the
+  smoothing switch (hence ours on the Video page): with `Oculus` ScoreSaber lists the headset as
+  unknown. Ours is off by default and overrules SteamVR's flags while off.
+- **Controller prediction** (Tracking page, `PredictionMode`): "Oculus Link"
+  (`tracking/src/swing.rs`, the default) replicates Link's measured prediction and was judged
+  perfect on a headset; do not tune it. "Precise" (`precise.rs`) is the first 0.2.0's, kept
+  verbatim.
 - **Audio**: 48 kHz s16 PCM in 5 ms datagrams both ways, with an adaptive `JitterBuffer`
   (`protocol/src/audio.rs`) on each receiver. Linux server creates PipeWire `Audio/Sink` and
   `Audio/Source` streams named "OpenLink" only while a headset is connected
   (`server/src/audio/pipewire.rs`); platform-neutral logic is in `audio::Bridge`. Windows
   (`audio/windows.rs`, WASAPI) cannot create devices: the GUI's Install button creates Steam's
-  signed "Steam Streaming Speakers/Microphone" devices from the driver store (`audio/install.rs`,
+  signed "Steam Streaming Speakers/Microphone" devices from the driver store, or from Steam's
+  own copy in `Common Files\Steam\drivers` where it was never staged (`audio/install.rs`,
   `openlink --install-audio-devices` run elevated); the server loopback-captures the default
   output and plays the mic into Steam Streaming Microphone, and the driver (`driver/src/audio.rs`)
   names both as the HMD's audio devices so SteamVR switches Windows to them.
 - UDP sockets are bound with `protocol::net::bind_udp`: on Windows it disables
   `SIO_UDP_CONNRESET`, without which a send to a not-yet-running peer fails the next receive.
   Quest uses AAudio (`quest/src/audio.rs`) and requests `RECORD_AUDIO` via JNI.
-- **USB cable** ("USB cable" setting): the headset tries Horizon OS's USB network link (NCM, no
+- **USB cable** ("USB cable" setting, the default): the headset tries Horizon OS's USB network link (NCM, no
   developer mode; `quest/src/usb_net.rs`, IPv6 link-local, discovery to `ff02::1`), then ADB
-  (`adb reverse` TCP 9757 tunnelling the datagrams, `protocol/src/usb.rs`, `client::UsbTunnel`).
+  (`adb reverse` TCP 9757 tunnelling the datagrams, `protocol/src/usb.rs`, `client::UsbTunnel`),
+  which the PC only offers with "ADB fallback" ticked (`usb_adb`, off by default).
   `server/src/usb.rs` relays both into the session from loopback, so the session sees a loopback
   headset and ignores LAN ones in this mode. `mock-headset --usb-network IFINDEX` / `--usb`
   test them without a headset.
@@ -151,15 +164,19 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   streaming" on a chosen card and band (Windows Mobile Hotspot via WinRT
   `NetworkOperatorTetheringManager`). Windows only for now (`hotspot::SUPPORTED`): the Linux
   `nmcli` AP backend does not work yet, so Linux hides the option, loads a saved hotspot mode
-  as Wi-Fi and refuses `--hotspot-selftest`; `linux.rs` stays built for crash cleanup. The headset joins it from its
+  as the default mode and refuses `--hotspot-selftest`; `linux.rs` stays built for crash cleanup. The headset joins it from its
   own Wi-Fi settings and discovers the PC as on any LAN; the session ignores other networks in
-  this mode. The hotspot must never outlive the app: dropped after the window, Ctrl+C/signal
+  this mode. The hotspot must never outlive the app: dropped after the window and tray, Ctrl+C/signal
   handlers, and a marker file for crash cleanup.
 - **Headset client** (`openlink-client`) is platform-independent: the `TrackingSource` trait is the
   seam between the OpenXR implementation (`openlink-quest/src/tracking.rs`) and `mock-headset`,
   which exercises the whole PC side without a headset.
 - **Quest app** (`openlink-quest`, `#![cfg(target_os = "android")]`): NativeActivity + OpenXR on the
-  main thread, with tracking/network, decoder (AMediaCodec) and audio threads beside it.
+  main thread, with tracking/network, decoder (AMediaCodec) and audio threads beside it. Those
+  live as long as one connection: after 15 s without the PC (`client::status`) the app shows its
+  status text (`status.rs`) and searches again.
+- **Icons** are made from `assets/logo.svg` by `scripts/make-icons.py` and checked in; `build.rs`
+  puts the .ico into the .exe, the build scripts compile `quest/android/res` into the APK.
 
 ## Conventions
 

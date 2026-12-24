@@ -196,6 +196,11 @@ impl Setup {
         let this = self.clone();
         std::thread::spawn(move || {
             let outcome = crate::audio::install::install_elevated();
+            // The helper is another process, whose own log lines are not in our log file.
+            match &outcome {
+                Ok(t) => log::info!("audio devices: {t}"),
+                Err(e) => log::error!("the audio devices were not installed: {e}"),
+            }
             {
                 let mut st = this.0.lock().unwrap();
                 st.shown.audio_outcome = Some(outcome);

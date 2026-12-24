@@ -4,22 +4,28 @@
 //! Each displayed frame is the newest decoded picture, submitted as a projection layer at the
 //! eye poses SteamVR rendered it with. The Quest compositor reprojects it to where the head is
 //! now, so head motion stays smooth even when the stream lags.
+//!
+//! While no PC is connected, a line of text says so instead (`status`). A PC that goes silent
+//! keeps its last picture on screen for [`GONE_AFTER`]; then the connection is given up and the
+//! search for a PC starts over, by any of the ways there are.
 
 use crate::decoder::{self, Output};
 use crate::egl;
 use crate::play_space::{self, PlayOrigin};
 use crate::render::Renderer;
+use crate::status::StatusScreen;
 use crate::tracking::{Actions, XrTracking};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use glam::{Quat, Vec3};
 use openlink_client::pacing::Correction;
+use openlink_client::status::{Phase, Via, CONNECTING_SHOWN, GONE_AFTER};
 use openlink_client::{Client, ClientState, FrameReporter};
 use openlink_protocol::{Fov, HeadsetInfo, Pose};
 use openxr as xr;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const TRACKING_HZ: f64 = 500.0;
 /// `adb shell setprop debug.openlink.server 192.168.1.10` skips LAN discovery.
@@ -147,9 +153,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         log::info!("display refresh rates {refresh_rates:?} (accepted beyond the runtime's list: {probed:?})");
     }
 
-    let output = Arc::new(Output::default());
     let mut session_running = false;
-    let client: Arc<OnceLock<Connected>> = Arc::new(OnceLock::new());
+    let link = Arc::new(Link::default());
+    let mut status = StatusScreen::new(app.clone(), egl.gl());
+    // The connection whose pictures are shown, and whether it has taken over from the text.
+    let mut shown_from: Option<Arc<Connected>> = None;
+    let mut taken_over = false;
     let mut last_present_ns = None;
     let mut applied_rate: Option<f32> = None;
     // When the rate was last asked for, to ask again while the display has not followed.
@@ -227,6 +236,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
 
         let state = waiter.wait().map_err(e("xrWaitFrame"))?;
         let woke_ns = openlink_protocol::time::monotonic_ns();
+        let client = link.connected();
+        if client.as_ref().map(Arc::as_ptr) != shown_from.as_ref().map(Arc::as_ptr) {
+            // Another connection, or none any more: nothing of the last one stays.
+            renderer.clear(&egl);
+            last_present_ns = None;
+            taken_over = false;
+            shown_from = client.clone();
+        }
         // Measure the display's real period (display times span whole periods, even across
         // skipped frames) and pace SteamVR to it.
         let t = state.predicted_display_time.as_nanos();
@@ -236,7 +253,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 let nominal = state.predicted_display_period.as_nanos().max(1);
                 let periods = ((t - t0) as f64 / nominal as f64).round();
                 if periods >= 1.0 {
-                    if let Some(c) = client.get() {
+                    if let Some(c) = &client {
                         c.reporter.display_period(((t - t0) as f64 / periods).round() as i64);
                     }
                 }
@@ -315,13 +332,16 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         lost_hmd: (0, None),
                         app: app.clone(),
                     };
-                    start_client(app.clone(), tracking, output.clone(), client.clone(), stop.clone());
+                    start_client(app.clone(), tracking, link.clone(), stop.clone());
                 }
             }
         }
 
         // Follow the refresh rate the server streams at.
-        let welcome = client.get().and_then(|c| c.state.lock().unwrap().welcome.clone());
+        let welcome = client.as_ref().and_then(|c| c.state.lock().unwrap().welcome.clone());
+        if welcome.is_some() && client.as_ref().is_some_and(|c| c.since.elapsed() >= CONNECTING_SHOWN) {
+            taken_over = true;
+        }
         if let Some(cfg) = &welcome {
             let size = (cfg.eye_width as i32, cfg.eye_height as i32);
             if eyes.first().is_none_or(|e| (e.width, e.height) != size) {
@@ -371,7 +391,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }
         }
         let period_ns = state.predicted_display_period.as_nanos();
-        let latest = if frozen { None } else { output.next(woke_ns, period_ns) };
+        let latest = client.as_ref().filter(|_| !frozen).and_then(|c| c.output.next(woke_ns, period_ns));
         stats.frames_since_new += 1;
         if let Some((_, p)) = &latest {
             stats.slack_ms.push((openlink_protocol::time::monotonic_ns() - p.decoded_ns) as f32 * 1e-6);
@@ -380,18 +400,35 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         stats.displayed += 1;
         stats.new_pictures += latest.is_some() as u32;
         let shown = renderer.update(&egl, latest);
-        if let Some(correction) = output.correction(period_ns) {
-            stats.phase = Some(correction);
-            if let Some(c) = client.get() {
+        if let Some(c) = &client {
+            if let Some(correction) = c.output.correction(period_ns) {
+                stats.phase = Some(correction);
                 c.reporter.vsync_shift(correction.shift_ns);
             }
         }
         stats.period_ms = period_ns as f32 * 1e-6;
-        stats.report(client.get().map(|c| &c.state), &output);
+        stats.report(client.as_deref());
         let Some(picture) = shown.filter(|_| state.should_render && !eyes.is_empty()) else {
-            stream.end(state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[]).map_err(e("xrEndFrame"))?;
+            let text = if taken_over {
+                status.hide();
+                None
+            } else if state.should_render {
+                let head = head.locate(&play, state.predicted_display_time).ok();
+                status.layer(&session, &play, head, link.phase())
+            } else {
+                None
+            };
+            let layers: &[&xr::CompositionLayerBase<xr::OpenGlEs>] = match &text {
+                Some(layer) => &[layer],
+                None => &[],
+            };
+            stream.end(state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, layers).map_err(e("xrEndFrame"))?;
             continue;
         };
+        if !taken_over || status.visible() {
+            taken_over = true;
+            status.hide();
+        }
 
         for (i, eye) in eyes.iter_mut().enumerate() {
             let index = eye.swapchain.acquire_image().map_err(e("acquire swapchain image"))?;
@@ -406,7 +443,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             if let Ok((loc, vel)) = head.relate(&play, state.predicted_display_time) {
                 stats.pose_error(&info.render_pose, &loc.pose, &vel.angular_velocity);
             }
-            if let Some(c) = client.get() {
+            if let Some(c) = &client {
                 c.reporter.displayed(
                     info.present_ns,
                     picture.received_ns,
@@ -453,12 +490,47 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     Ok(())
 }
 
+/// A connection to a PC, from finding it to giving it up.
 struct Connected {
     state: Arc<Mutex<ClientState>>,
     reporter: FrameReporter,
+    /// Its decoded pictures.
+    output: Arc<Output>,
+    since: Instant,
+}
+
+/// What the connection's thread tells the render loop.
+#[derive(Default)]
+struct Link {
+    phase: Mutex<Phase>,
+    connected: Mutex<Option<Arc<Connected>>>,
+}
+
+impl Link {
+    fn phase(&self) -> Phase {
+        *self.phase.lock().unwrap()
+    }
+
+    fn connected(&self) -> Option<Arc<Connected>> {
+        self.connected.lock().unwrap().clone()
+    }
+
+    fn set(&self, phase: Phase, connected: Option<Connected>) {
+        *self.phase.lock().unwrap() = phase;
+        *self.connected.lock().unwrap() = connected.map(Arc::new);
+    }
 }
 
 fn create_eye(session: &xr::Session<xr::OpenGlEs>, (width, height): (i32, i32)) -> Result<Eye, String> {
+    let (swapchain, images) = create_swapchain(session, (width, height))?;
+    Ok(Eye { swapchain, images, width, height })
+}
+
+/// A swapchain to draw into, and its images' GL textures.
+pub fn create_swapchain(
+    session: &xr::Session<xr::OpenGlEs>,
+    (width, height): (i32, i32),
+) -> Result<(xr::Swapchain<xr::OpenGlEs>, Vec<u32>), String> {
     let swapchain = session
         .create_swapchain(&xr::SwapchainCreateInfo {
             create_flags: xr::SwapchainCreateFlags::EMPTY,
@@ -473,7 +545,7 @@ fn create_eye(session: &xr::Session<xr::OpenGlEs>, (width, height): (i32, i32)) 
         })
         .map_err(|err| format!("swapchain: {err}"))?;
     let images = swapchain.enumerate_images().map_err(|err| format!("swapchain images: {err}"))?;
-    Ok(Eye { swapchain, images, width, height })
+    Ok((swapchain, images))
 }
 
 /// `XrTime` -> `CLOCK_MONOTONIC` nanoseconds (the clock the protocol uses).
@@ -529,95 +601,113 @@ fn eye_poses(head: &Pose, ipd: f32) -> [xr::Posef; 2] {
     })
 }
 
-/// Connects (over the USB cable if the server answers there, as a USB network link or through
-/// ADB, else discovering the server on the LAN, unless the property names one) and streams
-/// tracking on its own thread; decoded video flows into `output`, audio both ways through AAudio.
-/// `connected` is set once connected.
-fn start_client(
-    app: AndroidApp,
-    mut tracking: XrTracking,
-    output: Arc<Output>,
-    connected: Arc<OnceLock<Connected>>,
-    stop: Arc<AtomicBool>,
-) {
+/// A PC that was found, and what must stay open to reach it.
+struct Server {
+    addr: SocketAddr,
+    via: Via,
+    _tunnel: Option<openlink_client::UsbTunnel>,
+}
+
+/// Finds a PC and streams tracking to it on a thread of its own, and starts over when that PC is
+/// gone; decoded video and the state of it all go into `link`, audio both ways through AAudio.
+fn start_client(app: AndroidApp, mut tracking: XrTracking, link: Arc<Link>, stop: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("tracking".into())
         .spawn(move || {
             let mut usb_network = crate::usb_net::UsbNetwork::new(app.clone());
-            let server = loop {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Some(addr) = server_from_property() {
-                    break addr;
-                }
-                // The USB cable as a network link (NCM, no developer mode needed), once the
-                // user has approved it. The process is bound to that network so the client's
-                // sockets use it; if no server answers there, it is unbound again for the rest.
-                if let Some(link) = usb_network.poll() {
-                    match crate::usb_net::bind_process(&link) {
-                        Ok(()) => match openlink_client::discover_usb(&tracking.info, link.scope_id, Duration::from_secs(1)) {
-                            Ok(Some(addr)) => {
-                                log::info!("server found over the USB network link ({})", link.interface);
-                                break addr;
-                            }
-                            Ok(None) => log::info!("USB network link {} is up, but no server answers on it (is the desktop app in USB cable mode?)", link.interface),
-                            Err(err) => log::warn!("USB network discovery: {err}"),
-                        },
-                        Err(err) => log::warn!("cannot use the USB network link: {err}"),
-                    }
-                    crate::usb_net::unbind_process();
-                }
-                // Then the USB cable through ADB (developer mode): the server in USB cable mode
-                // forwards this loopback port with `adb reverse`. Without that the connection
-                // is refused at once, or accepted by adbd and closed without the greeting.
-                let tunnel = SocketAddr::from(([127, 0, 0, 1], openlink_protocol::usb::TUNNEL_PORT));
-                match openlink_client::UsbTunnel::open(tunnel, Duration::from_millis(500)) {
-                    Ok(Some(t)) => {
-                        log::info!("server found over the USB cable");
-                        break t.addr();
-                    }
-                    Ok(None) => {}
-                    Err(err) => log::warn!("USB tunnel: {err}"),
-                }
-                match openlink_client::discover(&tracking.info, Duration::from_secs(2)) {
-                    Ok(Some(addr)) => break addr,
-                    Ok(None) => log::info!("no OpenLink server found on the LAN yet"),
-                    Err(err) => {
-                        log::warn!("discovery: {err}");
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
-                }
-            };
-            log::info!("connecting to {server}");
-            let mut client = match Client::connect(server) {
-                Ok(c) => c,
-                Err(err) => {
+            while let Some(server) = find_server(&tracking.info, &mut usb_network, &stop) {
+                log::info!("connecting to {} ({:?})", server.addr, server.via);
+                if let Err(err) = stream(&app, &mut tracking, &server, &link, &stop) {
                     log::error!("cannot open a socket: {err}");
-                    return;
+                    std::thread::sleep(Duration::from_secs(1));
                 }
-            };
-            match client.frame_reporter() {
-                Ok(reporter) => {
-                    let _ = connected.set(Connected { state: client.state(), reporter });
-                }
-                Err(err) => {
-                    log::error!("cannot open a socket: {err}");
-                    return;
-                }
+                link.set(Phase::Waiting, None);
+                // The USB network may be gone, and the next PC on another one.
+                crate::usb_net::unbind_process();
             }
-            match client.log_sender() {
-                Ok(sender) => crate::logcat::spawn(sender, client.state(), stop.clone()),
-                Err(err) => log::error!("cannot open a socket for the log: {err}"),
-            }
-            decoder::spawn(client.video_frames().expect("video receiver"), client.state(), output);
-            match client.microphone() {
-                Ok(mic) => crate::audio::spawn(app, client.speakers(), mic, client.state(), stop.clone()),
-                Err(err) => log::error!("cannot open a socket for the microphone: {err}"),
-            }
-            client.run(&mut tracking, TRACKING_HZ, &stop);
         })
         .expect("spawn tracking thread");
+}
+
+/// Looks for a PC until one answers: over the USB cable, as a USB network link or through ADB,
+/// else on the LAN, unless the property names one. `None` once `stop` is set.
+fn find_server(info: &HeadsetInfo, usb_network: &mut crate::usb_net::UsbNetwork, stop: &AtomicBool) -> Option<Server> {
+    while !stop.load(Ordering::Acquire) {
+        if let Some(addr) = server_from_property() {
+            return Some(Server { addr, via: Via::Address, _tunnel: None });
+        }
+        // The USB cable as a network link (NCM, no developer mode needed), once the
+        // user has approved it. The process is bound to that network so the client's
+        // sockets use it; if no server answers there, it is unbound again for the rest.
+        if let Some(link) = usb_network.poll() {
+            match crate::usb_net::bind_process(&link) {
+                Ok(()) => match openlink_client::discover_usb(info, link.scope_id, Duration::from_secs(1)) {
+                    Ok(Some(found)) => {
+                        log::info!("server found over the USB network link ({})", link.interface);
+                        return Some(Server { addr: found.addr, via: Via::UsbNetwork, _tunnel: None });
+                    }
+                    Ok(None) => log::info!("USB network link {} is up, but no server answers on it (is the desktop app in USB cable mode?)", link.interface),
+                    Err(err) => log::warn!("USB network discovery: {err}"),
+                },
+                Err(err) => log::warn!("cannot use the USB network link: {err}"),
+            }
+            crate::usb_net::unbind_process();
+        }
+        // Then the USB cable through ADB (developer mode): the server in USB cable mode, with
+        // its ADB fallback on, forwards this loopback port with `adb reverse`. Without that the
+        // connection is refused at once, or accepted by adbd and closed without the greeting.
+        let tunnel = SocketAddr::from(([127, 0, 0, 1], openlink_protocol::usb::TUNNEL_PORT));
+        match openlink_client::UsbTunnel::open(tunnel, Duration::from_millis(500)) {
+            Ok(Some(t)) => {
+                log::info!("server found over the USB cable");
+                return Some(Server { addr: t.addr(), via: Via::UsbAdb, _tunnel: Some(t) });
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!("USB tunnel: {err}"),
+        }
+        match openlink_client::discover(info, Duration::from_secs(2)) {
+            Ok(Some(found)) => {
+                let via = if found.config.hotspot { Via::Hotspot } else { Via::WiFi };
+                return Some(Server { addr: found.addr, via, _tunnel: None });
+            }
+            Ok(None) => log::info!("no OpenLink server found on the LAN yet"),
+            Err(err) => {
+                log::warn!("discovery: {err}");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+    None
+}
+
+/// Streams with `server` until it was silent for [`GONE_AFTER`] or `stop` is set.
+fn stream(
+    app: &AndroidApp,
+    tracking: &mut XrTracking,
+    server: &Server,
+    link: &Link,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    let mut client = Client::connect(server.addr)?;
+    client.give_up_after(GONE_AFTER);
+    let output = Arc::new(Output::default());
+    let connected =
+        Connected { state: client.state(), reporter: client.frame_reporter()?, output: output.clone(), since: Instant::now() };
+    link.set(Phase::Connecting(server.via), Some(connected));
+    // This connection's threads end with it. (The decoder's ends with the client's frames.)
+    let over = Arc::new(AtomicBool::new(false));
+    match client.log_sender() {
+        Ok(sender) => crate::logcat::spawn(sender, client.state(), over.clone()),
+        Err(err) => log::error!("cannot open a socket for the log: {err}"),
+    }
+    decoder::spawn(client.video_frames().expect("video receiver"), client.state(), output);
+    match client.microphone() {
+        Ok(mic) => crate::audio::spawn(app.clone(), client.speakers(), mic, client.state(), over.clone()),
+        Err(err) => log::error!("cannot open a socket for the microphone: {err}"),
+    }
+    client.run(tracking, TRACKING_HZ, stop);
+    over.store(true, Ordering::Release);
+    Ok(())
 }
 
 fn system_property(name: &str) -> Option<String> {
@@ -732,12 +822,12 @@ impl Stats {
     }
 
     /// Every few seconds: logs, and adjusts the head prediction.
-    fn report(&mut self, client: Option<&Arc<Mutex<ClientState>>>, output: &Output) {
+    fn report(&mut self, client: Option<&Connected>) {
         let elapsed = self.since.elapsed().as_secs_f32();
         if elapsed < 5.0 {
             return;
         }
-        let out = output.take_counters();
+        let out = client.map(|c| c.output.take_counters()).unwrap_or_default();
         if out.skipped + out.unmatched > 0 || out.released != out.collected {
             log::info!(
                 "pictures dropped: {} overtaken by a newer one, {} without frame info, {} replaced before collection ({} decoded, {} collected)",
@@ -810,7 +900,7 @@ impl Stats {
             );
         }
         if let Some(c) = client {
-            let c = c.lock().unwrap();
+            let c = c.state.lock().unwrap();
             log::info!(
                 "display {:.1} fps, new pictures {:.1} fps; video total {} frames, {} lost, {} dropped waiting for IDR, {} decoder overflow",
                 self.displayed as f32 / elapsed,

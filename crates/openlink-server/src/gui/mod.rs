@@ -3,6 +3,9 @@
 //! The Home page answers "what do I do now": one line of state with the next step, then
 //! anything that needs attention, then the stream's figures. The Setup page lists what has to
 //! be installed on the PC and installs it ([`crate::setup`]). The rest are settings.
+//!
+//! Closing the window destroys it (nothing is drawn, and no GPU memory held, while a game
+//! runs), but OpenLink goes on in the tray ([`crate::tray`]), where a new one can be opened.
 
 mod pages;
 mod settings;
@@ -14,39 +17,115 @@ use crate::logcapture::{LogCapture, Phase};
 use crate::session::Status;
 use crate::setup::{Setup, Snapshot};
 use crate::stats_window::StatsWindow;
+use crate::tray::{self, Control, Tray};
 use eframe::egui::{self, RichText};
+use eframe::UserEvent;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use theme::strong;
 use widgets::{notice, primary, Level};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
+use winit::window::WindowId;
 
-pub fn run(status: Arc<Mutex<Status>>, settings: Arc<Mutex<Settings>>, log_capture: LogCapture) -> eframe::Result {
+/// Shows the window, and again whenever the tray asks for it, until OpenLink is quit there.
+/// Without `background`, or where there is no tray, closing the window is quitting.
+pub fn run(
+    status: Arc<Mutex<Status>>,
+    settings: Arc<Mutex<Settings>>,
+    log_capture: LogCapture,
+    background: bool,
+) -> Result<(), String> {
+    // One event loop for every window and the time between them: a process can only make one,
+    // and the desktop expects its messages to be taken off it even without a window. (Windows
+    // programs that broadcast one would hang, and Wayland drops a client that does not read.)
+    let mut event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
+    let control = Control::new(event_loop.create_proxy());
+    let tray = if background { Tray::start(&control) } else { None };
+    if background {
+        tray::listen(&control);
+    }
+    let draft = settings.lock().unwrap().clone();
+    // Kept from one window to the next, so a new one shows what the last one did.
+    let mut app = App {
+        status,
+        settings,
+        draft,
+        page: Page::Home,
+        save_error: None,
+        meters: settings::Meters::default(),
+        stats_window: StatsWindow::default(),
+        log_capture,
+        setup: Setup::default(),
+    };
+    show(&mut event_loop, &mut app, &control)?;
+    while !control.quitting() && tray.as_ref().is_some_and(Tray::shown) {
+        log::info!("window closed; OpenLink keeps running in the tray");
+        // Anything asked for after this look wakes the loop.
+        if !control.wanted() {
+            event_loop.run_app_on_demand(&mut Waiting(&control)).map_err(|e| e.to_string())?;
+        }
+        if control.quitting() {
+            break;
+        }
+        // Not worth ending a stream for.
+        if let Err(e) = show(&mut event_loop, &mut app, &control) {
+            log::error!("the window could not be opened again: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// The event loop's work while there is no window: wait until one is wanted.
+struct Waiting<'a>(&'a Control);
+
+impl ApplicationHandler<UserEvent> for Waiting<'_> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
+    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+
+    /// [`Control`] woke the loop. (Not in `about_to_wait`: on Windows, winit then sleeps once
+    /// more before it ends, until something else happens.)
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _: UserEvent) {
+        if self.0.wanted() {
+            event_loop.exit();
+        }
+    }
+}
+
+/// Opens the window and returns once it is closed.
+fn show(event_loop: &mut EventLoop<UserEvent>, app: &mut App, control: &Control) -> Result<(), String> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../../assets/icon.png")).expect("a valid icon");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
             .with_inner_size([860.0, 620.0])
             .with_min_inner_size([680.0, 460.0])
             .with_title("OpenLink"),
         ..Default::default()
     };
-    eframe::run_native(
+    let mut opened = false;
+    let mut window = eframe::create_native(
         "OpenLink",
         options,
-        Box::new(move |cc| {
+        Box::new(|cc| {
             theme::setup(&cc.egui_ctx);
-            let draft = settings.lock().unwrap().clone();
-            Ok(Box::new(App {
-                status,
-                settings,
-                draft,
-                page: Page::Home,
-                save_error: None,
-                meters: settings::Meters::default(),
-                stats_window: StatsWindow::default(),
-                log_capture,
-                setup: Setup::default(),
-            }))
+            control.set_window(Some(cc.egui_ctx.clone()));
+            opened = true;
+            Ok(Box::new(Window(app)))
         }),
-    )
+        event_loop,
+    );
+    let result = event_loop.run_app_on_demand(&mut window);
+    drop(window);
+    control.set_window(None);
+    result.map_err(|e| e.to_string())?;
+    // eframe only logs why.
+    if opened { Ok(()) } else { Err("no window could be opened".into()) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,11 +134,13 @@ enum Page {
     Setup,
     Video,
     Audio,
+    Tracking,
     Connection,
 }
 
 impl Page {
-    const ALL: [Page; 5] = [Page::Home, Page::Setup, Page::Video, Page::Audio, Page::Connection];
+    const ALL: [Page; 6] =
+        [Page::Home, Page::Setup, Page::Video, Page::Audio, Page::Tracking, Page::Connection];
 
     fn label(self) -> &'static str {
         match self {
@@ -67,6 +148,7 @@ impl Page {
             Page::Setup => "Setup",
             Page::Video => "Video",
             Page::Audio => "Audio",
+            Page::Tracking => "Tracking",
             Page::Connection => "Connection",
         }
     }
@@ -85,8 +167,17 @@ struct App {
     setup: Setup,
 }
 
-impl eframe::App for App {
+/// What one window shows of the [`App`], which outlives it.
+struct Window<'a>(&'a mut App);
+
+impl eframe::App for Window<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.0.ui(ui);
+    }
+}
+
+impl App {
+    fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.sync_draft();
         theme::apply(&ctx, self.draft.theme);
@@ -119,6 +210,7 @@ impl eframe::App for App {
                         Page::Setup => self.setup_page(ui, &status, &setup),
                         Page::Video => self.video_page(ui, &status),
                         Page::Audio => self.audio_page(ui, &status),
+                        Page::Tracking => self.tracking_page(ui),
                         Page::Connection => self.connection_page(ui, &status),
                     }
                 });
@@ -138,14 +230,14 @@ impl eframe::App for App {
         };
         ctx.request_repaint_after(Duration::from_millis(after));
     }
-}
 
-impl App {
-    /// The refresh rate and the theme are saved as soon as they are picked (the rate in SteamVR,
-    /// too), so the draft always shows the saved ones.
+    /// These are saved as soon as they are picked (the refresh rate in SteamVR, too), so the draft
+    /// always shows the saved ones.
     fn sync_draft(&mut self) {
         let saved = self.settings.lock().unwrap();
         self.draft.refresh_rate = saved.refresh_rate;
+        self.draft.motion_smoothing = saved.motion_smoothing;
+        self.draft.prediction = saved.prediction;
         self.draft.theme = saved.theme;
     }
 

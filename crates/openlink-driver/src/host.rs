@@ -306,6 +306,22 @@ impl Host {
         }
     }
 
+    pub fn setting_bool(&self, section: &CStr, key: &CStr) -> Option<bool> {
+        let mut err = VRSettingsError_None;
+        // SAFETY: as above.
+        let v = unsafe { call!(self.settings, GetBool, section.as_ptr(), key.as_ptr(), &mut err) };
+        (err == VRSettingsError_None).then_some(v)
+    }
+
+    pub fn set_setting_bool(&self, section: &CStr, key: &CStr, v: bool) {
+        let mut err = VRSettingsError_None;
+        // SAFETY: as above.
+        unsafe { call!(self.settings, SetBool, section.as_ptr(), key.as_ptr(), v, &mut err) };
+        if err != VRSettingsError_None {
+            self.log(&format!("setting {section:?}/{key:?} write failed: {err}"));
+        }
+    }
+
     pub fn create_bool(
         &self,
         c: PropertyContainerHandle_t,

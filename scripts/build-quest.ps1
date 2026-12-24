@@ -74,7 +74,11 @@ try {
     $aligned = Join-Path $out 'aligned.apk'
     $apk = Join-Path $out 'openlink.apk'
 
-    Invoke-Checked $aapt2 @('link', '-o', $unaligned, '--manifest', 'crates\openlink-quest\android\AndroidManifest.xml', '-I', $platformJar)
+    # The icon is the only resource.
+    $resources = Join-Path $out 'resources.zip'
+    Invoke-Checked $aapt2 @('compile', '--dir', 'crates\openlink-quest\android\res', '-o', $resources)
+    Invoke-Checked $aapt2 @('link', '-o', $unaligned, '--manifest', 'crates\openlink-quest\android\AndroidManifest.xml',
+        '-I', $platformJar, $resources)
     # The native libraries go into the APK under lib/arm64-v8a/.
     $libs = @(
         (Join-Path $root "target\aarch64-linux-android\$profileName\libopenlink_quest.so"),
@@ -98,7 +102,7 @@ try {
     }
     Invoke-Checked $apksigner @('sign', '--ks', $keystore, '--ks-pass', 'pass:android', '--key-pass', 'pass:android',
         '--out', $apk, $aligned)
-    Remove-Item -Force $unaligned, $aligned, "$apk.idsig" -ErrorAction SilentlyContinue
+    Remove-Item -Force $unaligned, $aligned, $resources, "$apk.idsig" -ErrorAction SilentlyContinue
     Write-Host "Built $apk"
 
     if ($Install) {

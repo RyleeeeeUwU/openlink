@@ -1,4 +1,5 @@
-//! Compiles the video compute shaders to SPIR-V with `glslc` (from shaderc / the Vulkan SDK).
+//! Compiles the video compute shaders to SPIR-V with `glslc` (from shaderc / the Vulkan SDK), and
+//! gives the Windows program its icon.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -33,6 +34,22 @@ fn main() {
             .unwrap_or_else(|e| panic!("cannot run glslc ({e}); install shaderc or the Vulkan SDK"));
         assert!(status.success(), "glslc failed on {src}");
     }
+    #[cfg(windows)]
+    windows_resource();
+}
+
+/// The icon Explorer and the taskbar show, and the name Windows shows when the program asks for
+/// administrator rights. (Made by `scripts/make-icons.py`.)
+#[cfg(windows)]
+fn windows_resource() {
+    const ICON: &str = "../../assets/openlink.ico";
+    println!("cargo:rerun-if-changed={ICON}");
+    winresource::WindowsResource::new()
+        .set_icon(ICON)
+        .set("ProductName", "OpenLink")
+        .set("FileDescription", "OpenLink")
+        .compile()
+        .expect("cannot compile the program's icon (is the Windows SDK installed?)");
 }
 
 /// `glslc` from PATH, or from the Vulkan SDK (whose installer sets `VULKAN_SDK` but, on

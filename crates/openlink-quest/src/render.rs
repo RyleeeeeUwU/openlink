@@ -209,6 +209,15 @@ impl Renderer {
         self.frames.back().map(|c| c.info)
     }
 
+    /// Lets go of the pictures of a connection that is over.
+    pub fn clear(&mut self, egl: &egl::Context) {
+        for mut old in self.frames.drain(..) {
+            if let Some(i) = old.egl_image.take() {
+                egl.destroy(i);
+            }
+        }
+    }
+
     fn prepare(egl: &egl::Context, image: Image, info: Picture) -> Result<Current, String> {
         let buffer = image.hardware_buffer().map_err(|e| format!("hardware buffer: {e:?}"))?;
         let desc = buffer.describe();

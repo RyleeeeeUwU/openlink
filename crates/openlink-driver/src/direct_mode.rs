@@ -212,6 +212,14 @@ pub fn pacing() -> (bool, u32, bool) {
 /// Motion smoothing, as SteamVR's settings ask for it. Locked after `COMPOSITOR`, if both are.
 static SMOOTHING: Mutex<Smoothing> = Mutex::new(Smoothing::new());
 
+/// Whether the desktop app's motion smoothing setting is on. Until it says so, it is off.
+static ALLOW_SMOOTHING: AtomicBool = AtomicBool::new(false);
+
+/// Takes the desktop app's motion smoothing setting; SteamVR's is looked at only while it is on.
+pub fn allow_smoothing(on: bool) {
+    ALLOW_SMOOTHING.store(on, Ordering::Release);
+}
+
 /// The game's frame time lately, from SteamVR's frame timing: decides with the missed frames
 /// whether motion smoothing holds it at half rate.
 pub fn note_game_cost(ms: f32) {
@@ -657,8 +665,10 @@ unsafe extern "C" fn get_frame_timing(_this: *mut c_void, timing: *mut DriverDir
     crate::guard((), || {
         // SAFETY: SteamVR passes a valid pointer, or null.
         let Some(t) = (unsafe { timing.as_mut() }) else { return };
+        let allowed = ALLOW_SMOOTHING.load(Ordering::Acquire);
         let mut s = SMOOTHING.lock().unwrap();
-        if s.set_flags(t.m_nReprojectionFlags) {
+        // With the desktop app's setting off, as if it were off in SteamVR too.
+        if s.set_flags(if allowed { t.m_nReprojectionFlags } else { 0 }) {
             log::info!("motion smoothing: {} (flags {:#x})", if s.enabled() { "on" } else { "off" }, t.m_nReprojectionFlags);
         }
         let throttle = FRAMES_TO_THROTTLE.load(Ordering::Acquire).max(s.halves() as u32);

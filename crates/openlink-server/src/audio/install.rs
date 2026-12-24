@@ -3,7 +3,7 @@
 //! Windows cannot create audio devices from user mode, and a driver of our own would need
 //! Microsoft's signature. Every SteamVR PC already has a pair of signed virtual audio drivers,
 //! though: Steam's own "Steam Streaming Speakers" and "Steam Streaming Microphone" (Remote Play
-//! uses them), which Steam puts in the Windows driver store. Each is a root-enumerated device:
+//! uses them), which come with the Steam client. Each is a root-enumerated device:
 //!
 //! * **Steam Streaming Speakers**: an output device whose sound goes nowhere. Made the default
 //!   output while SteamVR runs, PC sound stops coming from the desk speakers and is streamed to
@@ -12,11 +12,14 @@
 //! * **Steam Streaming Microphone**: an output *and* an input device joined like a cable. The
 //!   headset's microphone plays into its output and applications record from its input.
 //!
-//! The driver packages often sit in the driver store without a device using them (Steam adds
-//! the devices only when Remote Play first needs them, and they can be removed). Installing
-//! here means creating the device and binding the stored package to it, as `devcon install`
-//! does, which needs administrator rights: the GUI runs `openlink --install-audio-devices`
-//! elevated ([`install_elevated`]), which ends up in [`install`].
+//! Steam adds the devices only when Remote Play first needs them, and they can be removed, so a
+//! PC often has the driver packages without a device using them. The packages are in one or both
+//! of two places ([`find_inf`]): the Windows driver store, once something installed them, and
+//! always the Steam service's own folder, which it unpacks them into. Installing here means
+//! creating the device and binding the package to it, as `devcon install` does (Windows adds the
+//! package to its driver store on the way), which needs administrator rights: the GUI runs
+//! `openlink --install-audio-devices` elevated ([`install_elevated`]), which ends up in
+//! [`install`].
 //!
 //! The SteamVR driver then names both as the headset's audio devices
 //! (`Prop_Audio_Default*DeviceId_String`), so SteamVR switches Windows to them while it runs and
@@ -165,35 +168,43 @@ fn install_one(d: &Driver) -> Result<String, String> {
     Ok(format!("{} installed{}", d.name, if reboot.as_bool() { " (restart Windows to finish)" } else { "" }))
 }
 
-/// The driver package in the Windows driver store, where Steam puts it
-/// (`FileRepository\steamstreamingspeakers.inf_amd64_<hash>\SteamStreamingSpeakers.inf`); the
-/// newest when Steam updated it.
+/// The driver package's INF: from the Windows driver store if it is there, or else from the Steam
+/// service's folder. Only a PC that has used Remote Play (or otherwise installed the drivers) has
+/// them in the store, and looking nowhere else made the installation fail on the others.
 fn find_inf(d: &Driver) -> Result<PathBuf, String> {
     let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
     let store = root.join(r"System32\DriverStore\FileRepository");
-    let prefix = format!("{}_", d.inf);
-    let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&store)
-        .map_err(|e| format!("cannot read the driver store {}: {e}", store.display()))?
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&prefix))
-        .filter_map(|e| {
-            let inf = std::fs::read_dir(e.path())
-                .ok()?
-                .flatten()
-                .find(|f| f.file_name().to_string_lossy().eq_ignore_ascii_case(d.inf))?
-                .path();
-            Some((e.metadata().and_then(|m| m.modified()).ok()?, inf))
-        })
-        .collect();
-    found.sort();
-    found.pop().map(|(_, p)| p).ok_or_else(|| {
+    let common = std::env::var_os("CommonProgramFiles(x86)")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| r"C:\Program Files (x86)\Common Files".into());
+    let steam = common.join(r"Steam\drivers\Windows10\x64");
+    find_inf_in(d, &store, &steam).ok_or_else(|| {
         format!(
-            "Steam's driver is not on this PC (no {} in {}). It comes with the Steam client; \
-             starting a Steam Remote Play session once, or reinstalling Steam, adds it",
+            "Steam's driver is not on this PC (no {} in {} or {}). It comes with the Steam client: \
+             start Steam once, or reinstall it if that does not help, and try again",
             d.inf,
-            store.display()
+            store.display(),
+            steam.display()
         )
     })
+}
+
+fn find_inf_in(d: &Driver, store: &Path, steam: &Path) -> Option<PathBuf> {
+    let inf_in = |dir: &Path| {
+        let files = std::fs::read_dir(dir).ok()?;
+        Some(files.flatten().find(|f| f.file_name().to_string_lossy().eq_ignore_ascii_case(d.inf))?.path())
+    };
+    // `FileRepository\steamstreamingspeakers.inf_amd64_<hash>\SteamStreamingSpeakers.inf`; the
+    // newest when Steam updated it.
+    let prefix = format!("{}_", d.inf);
+    let stored = std::fs::read_dir(store)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&prefix))
+        .filter_map(|e| Some((e.metadata().and_then(|m| m.modified()).ok()?, inf_in(&e.path())?)))
+        .max();
+    stored.map(|(_, inf)| inf).or_else(|| inf_in(steam))
 }
 
 /// A device info set, destroyed on drop.
@@ -302,5 +313,35 @@ fn create_device(d: &Driver, inf: &Path) -> windows::core::Result<()> {
         let ids: Vec<u8> = d.hardware_id.encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes).collect();
         SetupDiSetDeviceRegistryPropertyW(set.0, &mut info, SPDRP_HARDWAREID, Some(&ids))?;
         SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set.0, Some(&info))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_driver_in_the_store_or_in_steams_folder() {
+        let dir = std::env::temp_dir().join(format!("openlink-find-inf-{}", std::process::id()));
+        let (store, steam) = (dir.join("store"), dir.join("steam"));
+        let find = |d: &Driver| find_inf_in(d, &store, &steam);
+        assert_eq!(find(&SPEAKERS), None, "neither folder exists");
+
+        std::fs::create_dir_all(&steam).unwrap();
+        for f in ["SteamStreamingSpeakers.inf", "SteamStreamingMicrophone.inf", "steamxbox.inf"] {
+            std::fs::write(steam.join(f), "").unwrap();
+        }
+        assert_eq!(find(&SPEAKERS), Some(steam.join("SteamStreamingSpeakers.inf")));
+
+        // Another package in the store, and one without its INF, change nothing.
+        std::fs::create_dir_all(store.join("steamstreamingmicrophone.inf_amd64_1")).unwrap();
+        assert_eq!(find(&SPEAKERS), Some(steam.join("SteamStreamingSpeakers.inf")));
+        assert_eq!(find(&MICROPHONE), Some(steam.join("SteamStreamingMicrophone.inf")));
+
+        let package = store.join("steamstreamingspeakers.inf_amd64_2");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("SteamStreamingSpeakers.inf"), "").unwrap();
+        assert_eq!(find(&SPEAKERS), Some(package.join("SteamStreamingSpeakers.inf")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

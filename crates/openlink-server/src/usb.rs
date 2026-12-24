@@ -5,16 +5,18 @@
 //!   network adapter. The link is IPv6 link-local only, so this service listens on IPv6 UDP
 //!   [`SERVER_PORT`] (the session's own socket is IPv4) and relays each link-local peer through
 //!   a loopback UDP socket of its own into the session.
-//! * **ADB** (developer mode): this service keeps `adb reverse` set up on every connected headset
-//!   (so the app's loopback TCP [`TUNNEL_PORT`] reaches this PC) and relays each
-//!   [`openlink_protocol::usb`] tunnel connection the same way. `adb reverse` lasts until the
-//!   headset is unplugged or the adb server restarts, so it is renewed every few seconds while no
-//!   tunnel is up; the headset app retries just as often.
+//! * **ADB** (developer mode), only with the "ADB fallback" setting ([`Settings::usb_adb`]): this
+//!   service keeps `adb reverse` set up on every connected headset (so the app's loopback TCP
+//!   [`TUNNEL_PORT`] reaches this PC) and relays each [`openlink_protocol::usb`] tunnel
+//!   connection the same way. `adb reverse` lasts until the headset is unplugged or the adb
+//!   server restarts, so it is renewed every few seconds while no tunnel is up; the headset app
+//!   retries just as often.
 //!
 //! Either way the session sees a headset at a loopback address and runs exactly as over Wi-Fi;
 //! in this mode it ignores headsets anywhere else (see `session.rs`), so the stream never falls
 //! back to Wi-Fi without being asked. Both only run while the connection setting is
-//! "USB cable".
+//! "USB cable". Without the ADB setting `adb` is not even looked for, and nothing listens for
+//! its tunnel, so a forwarding left over from before leads nowhere.
 
 use crate::config::{ConnectionMode, Settings};
 use crate::session::{Status, UsbLink};
@@ -95,23 +97,30 @@ fn run(status: &Mutex<Status>, settings: &Mutex<Settings>, stop: &AtomicBool) {
     let mut listener: Option<TcpListener> = None;
     let mut tunnel: Option<Tunnel> = None;
     let mut ncm: Option<NcmRelay> = None;
-    let mut adb = Adb::find();
+    let mut adb: Option<Adb> = None;
     let mut last_adb: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
-        if settings.lock().unwrap().connection != ConnectionMode::Usb {
-            if listener.take().is_some() {
-                log::info!("USB: off (Wi-Fi mode)");
-            }
+        let (mode, use_adb) = {
+            let s = settings.lock().unwrap();
+            (s.connection, s.usb_adb)
+        };
+        if mode != ConnectionMode::Usb || !use_adb {
+            // Closing the tunnel ends a session that runs over it.
+            listener = None;
+            last_adb = None;
             if let Some(t) = tunnel.take() {
+                log::info!("USB: ADB is off, closing its tunnel");
                 t.close();
             }
+        }
+        if mode != ConnectionMode::Usb {
             if let Some(r) = ncm.take() {
+                log::info!("USB: off");
                 r.close();
             }
             set_status(status, None);
             set_link(status, None);
-            last_adb = None;
             std::thread::sleep(POLL * 2);
             continue;
         }
@@ -119,10 +128,33 @@ fn run(status: &Mutex<Status>, settings: &Mutex<Settings>, stop: &AtomicBool) {
         if ncm.is_none() {
             match NcmRelay::start() {
                 Ok(r) => ncm = Some(r),
-                Err(e) => log::warn!("USB: cannot listen for USB network links on IPv6 UDP {SERVER_PORT}: {e}"),
+                Err(e) => {
+                    let text = format!("cannot listen for USB network links on IPv6 UDP {SERVER_PORT}: {e}");
+                    // With ADB on, the cable may still work; its status lines follow.
+                    if use_adb {
+                        log::warn!("USB: {text}");
+                    } else {
+                        set_status(status, Some(text));
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
+                }
             }
         }
         let ncm_peer = ncm.as_ref().and_then(|r| *r.active.lock().unwrap());
+
+        if !use_adb {
+            set_link(status, ncm_peer.map(|_| UsbLink::NetworkLink));
+            set_status(
+                status,
+                Some(match ncm_peer {
+                    Some(peer) => format!("headset connected over the USB network link ({})", peer.ip()),
+                    None => "waiting for the headset's USB network link".into(),
+                }),
+            );
+            std::thread::sleep(POLL);
+            continue;
+        }
 
         if listener.is_none() {
             match TcpListener::bind((Ipv4Addr::LOCALHOST, TUNNEL_PORT)).and_then(|l| l.set_nonblocking(true).map(|_| l)) {
@@ -158,7 +190,7 @@ fn run(status: &Mutex<Status>, settings: &Mutex<Settings>, stop: &AtomicBool) {
             }
             // Without adb only the USB network link is possible, which needs nothing here.
             let text = match &adb {
-                None => "waiting for the headset's USB network link (adb not found, so no developer-mode fallback)".into(),
+                None => "waiting for the headset's USB network link (no ADB fallback: adb was not found)".into(),
                 Some(adb) => adb.reverse_all(),
             };
             set_status(status, Some(text));

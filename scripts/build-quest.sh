@@ -49,7 +49,10 @@ rm -rf "$STAGE"; mkdir -p "$STAGE/lib/arm64-v8a"
 cp "target/aarch64-linux-android/$PROFILE/libopenlink_quest.so" "$STAGE/lib/arm64-v8a/"
 cp "$LOADER" "$STAGE/lib/arm64-v8a/"
 
-"$AAPT2" link -o "$OUT/unaligned.apk" --manifest crates/openlink-quest/android/AndroidManifest.xml -I "$PLATFORM_JAR"
+# The icon is the only resource.
+"$AAPT2" compile --dir crates/openlink-quest/android/res -o "$OUT/resources.zip"
+"$AAPT2" link -o "$OUT/unaligned.apk" --manifest crates/openlink-quest/android/AndroidManifest.xml -I "$PLATFORM_JAR" \
+    "$OUT/resources.zip"
 python3 - "$OUT/unaligned.apk" "$STAGE" <<'PY'
 import os, sys, zipfile
 apk, stage = sys.argv[1], sys.argv[2]
@@ -68,7 +71,7 @@ if [ ! -f "$KEYSTORE" ]; then
         -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null
 fi
 "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android --out "$OUT/openlink.apk" "$OUT/aligned.apk"
-rm -f "$OUT/unaligned.apk" "$OUT/aligned.apk" "$OUT/openlink.apk.idsig"
+rm -f "$OUT/unaligned.apk" "$OUT/aligned.apk" "$OUT/resources.zip" "$OUT/openlink.apk.idsig"
 echo "Built $OUT/openlink.apk"
 
 if [ "$INSTALL" = 1 ]; then

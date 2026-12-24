@@ -510,11 +510,17 @@ pub struct IVRProperties_Vtbl {
     ) -> PropertyContainerHandle_t,
 }
 
-/// `IVRSettings_003`. Only the getters and `SetFloat` are called.
+/// `IVRSettings_003`. Only the functions with a signature are called.
 #[repr(C)]
 pub struct IVRSettings_Vtbl {
     pub GetSettingsErrorNameFromEnum: *const c_void,
-    pub SetBool: *const c_void,
+    pub SetBool: unsafe extern "C" fn(
+        this: *mut Iface<Self>,
+        section: *const c_char,
+        key: *const c_char,
+        value: bool,
+        err: *mut EVRSettingsError,
+    ),
     pub SetInt32: *const c_void,
     pub SetFloat: unsafe extern "C" fn(
         this: *mut Iface<Self>,
@@ -524,7 +530,12 @@ pub struct IVRSettings_Vtbl {
         err: *mut EVRSettingsError,
     ),
     pub SetString: *const c_void,
-    pub GetBool: *const c_void,
+    pub GetBool: unsafe extern "C" fn(
+        this: *mut Iface<Self>,
+        section: *const c_char,
+        key: *const c_char,
+        err: *mut EVRSettingsError,
+    ) -> bool,
     pub GetInt32: *const c_void,
     pub GetFloat: unsafe extern "C" fn(
         this: *mut Iface<Self>,
