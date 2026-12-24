@@ -12,6 +12,7 @@ use crate::render::Renderer;
 use crate::tracking::{Actions, XrTracking};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use glam::{Quat, Vec3};
+use openlink_client::pacing::Correction;
 use openlink_client::{Client, ClientState, FrameReporter};
 use openlink_protocol::{Fov, HeadsetInfo, Pose};
 use openxr as xr;
@@ -146,7 +147,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         log::info!("display refresh rates {refresh_rates:?} (accepted beyond the runtime's list: {probed:?})");
     }
 
-    let output = Arc::new(Mutex::new(Output::default()));
+    let output = Arc::new(Output::default());
     let mut session_running = false;
     let client: Arc<OnceLock<Connected>> = Arc::new(OnceLock::new());
     let mut last_present_ns = None;
@@ -225,6 +226,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
 
         let state = waiter.wait().map_err(e("xrWaitFrame"))?;
+        let woke_ns = openlink_protocol::time::monotonic_ns();
         // Measure the display's real period (display times span whole periods, even across
         // skipped frames) and pace SteamVR to it.
         let t = state.predicted_display_time.as_nanos();
@@ -369,7 +371,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }
         }
         let period_ns = state.predicted_display_period.as_nanos();
-        let latest = if frozen { None } else { output.lock().unwrap().next(period_ns) };
+        let latest = if frozen { None } else { output.next(woke_ns, period_ns) };
         stats.frames_since_new += 1;
         if let Some((_, p)) = &latest {
             stats.slack_ms.push((openlink_protocol::time::monotonic_ns() - p.decoded_ns) as f32 * 1e-6);
@@ -378,26 +380,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         stats.displayed += 1;
         stats.new_pictures += latest.is_some() as u32;
         let shown = renderer.update(&egl, latest);
-        if stats.since.elapsed() >= Duration::from_secs(5) {
-            let mut out = output.lock().unwrap();
-            if out.trimmed + out.unmatched > 0 || out.released != out.collected {
-                log::info!(
-                    "pictures dropped: {} from the backlog, {} without frame info, {} replaced before collection ({} decoded, {} collected)",
-                    out.trimmed,
-                    out.unmatched,
-                    out.released.saturating_sub(out.collected),
-                    out.released,
-                    out.collected
-                );
-            }
-            (out.trimmed, out.unmatched, out.released, out.collected) = (0, 0, 0, 0);
-        }
-        stats.period_ms = state.predicted_display_period.as_nanos() as f32 * 1e-6;
-        if let Some(shift_ns) = stats.report(client.get().map(|c| &c.state)) {
+        if let Some(correction) = output.correction(period_ns) {
+            stats.phase = Some(correction);
             if let Some(c) = client.get() {
-                c.reporter.vsync_shift(shift_ns);
+                c.reporter.vsync_shift(correction.shift_ns);
             }
         }
+        stats.period_ms = period_ns as f32 * 1e-6;
+        stats.report(client.get().map(|c| &c.state), &output);
         let Some(picture) = shown.filter(|_| state.should_render && !eyes.is_empty()) else {
             stream.end(state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[]).map_err(e("xrEndFrame"))?;
             continue;
@@ -546,7 +536,7 @@ fn eye_poses(head: &Pose, ipd: f32) -> [xr::Posef; 2] {
 fn start_client(
     app: AndroidApp,
     mut tracking: XrTracking,
-    output: Arc<Mutex<Output>>,
+    output: Arc<Output>,
     connected: Arc<OnceLock<Connected>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -680,7 +670,9 @@ struct Stats {
     lead_ms: Vec<f32>,
     /// Per shown picture: ms between decode finishing and the render loop picking it up.
     slack_ms: Vec<f32>,
-    /// Display frame period (ms), for the phase of the slack.
+    /// The last correction of SteamVR's phase.
+    phase: Option<Correction>,
+    /// Display frame period (ms).
     period_ms: f32,
     /// Per new picture: how many SteamVR vsyncs its stamp is after the last shown picture's,
     /// and how many display frames after it it was shown. (1, 1) is smooth; (2, 2) is a frame
@@ -712,6 +704,7 @@ impl Default for Stats {
             errors: Vec::new(),
             lead_ms: Vec::new(),
             slack_ms: Vec::new(),
+            phase: None,
             period_ms: 11.1,
             cadence: Default::default(),
             last_present_ns: 0,
@@ -738,34 +731,34 @@ impl Stats {
         self.errors.push((degrees, mm));
     }
 
-    /// Every few seconds: logs, and returns a vsync shift (ns) that moves pictures' arrival
-    /// to `TARGET_SLACK_MS` before they are needed.
-    fn report(&mut self, client: Option<&Arc<Mutex<ClientState>>>) -> Option<i64> {
-        const TARGET_SLACK_MS: f32 = 6.0;
+    /// Every few seconds: logs, and adjusts the head prediction.
+    fn report(&mut self, client: Option<&Arc<Mutex<ClientState>>>, output: &Output) {
         let elapsed = self.since.elapsed().as_secs_f32();
         if elapsed < 5.0 {
-            return None;
+            return;
         }
-        // Slack is circular in the frame period: 0.5 ms and 10.6 ms (at 11.1) are the same
-        // phase, right at the boundary. Its circular mean is where pictures arrive.
-        let mut shift = None;
-        let p = self.period_ms.max(1.0);
-        if self.slack_ms.len() >= 20 {
-            let (mut sx, mut sy) = (0.0f32, 0.0f32);
-            for s in &self.slack_ms {
-                let a = s / p * std::f32::consts::TAU;
-                sx += a.cos();
-                sy += a.sin();
-            }
-            let mean = (sy.atan2(sx) / std::f32::consts::TAU * p).rem_euclid(p);
-            let mut error = mean - TARGET_SLACK_MS;
-            if error > p / 2.0 {
-                error -= p;
-            } else if error < -p / 2.0 {
-                error += p;
-            }
-            log::info!("picture phase: arrive {mean:.1} ms before pickup (target {TARGET_SLACK_MS}); shifting vsync by {:.1} ms", error * 0.5);
-            shift = Some((error * 0.5 * 1e6) as i64);
+        let out = output.take_counters();
+        if out.skipped + out.unmatched > 0 || out.released != out.collected {
+            log::info!(
+                "pictures dropped: {} overtaken by a newer one, {} without frame info, {} replaced before collection ({} decoded, {} collected)",
+                out.skipped,
+                out.unmatched,
+                out.released.saturating_sub(out.collected),
+                out.released,
+                out.collected
+            );
+        }
+        if out.waited > 0 {
+            log::info!("late pictures: waited for {}, {} came in time", out.waited, out.caught);
+        }
+        if let Some(c) = self.phase.take() {
+            let ms = |ns: i64| ns as f32 * 1e-6;
+            log::info!(
+                "picture phase: arrive {:.1} ms before pickup (target {:.1}); shifting vsync by {:.1} ms",
+                ms(c.early_ns),
+                ms(c.margin_ns),
+                ms(c.shift_ns)
+            );
         }
         if !self.errors.is_empty() {
             let pct = |v: &mut Vec<f32>, q: f32| {
@@ -837,6 +830,5 @@ impl Stats {
         );
         let (period_ms, last_present_ns, frames_since_new) = (self.period_ms, self.last_present_ns, self.frames_since_new);
         *self = Self { period_ms, last_present_ns, frames_since_new, ..Self::default() };
-        shift
     }
 }

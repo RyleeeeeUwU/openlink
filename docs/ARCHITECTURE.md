@@ -351,7 +351,50 @@ Measured with Beat Saber in SteamVR and a simulated Quest 3 on the same PC (160 
 35.1 to 31.3 ms once the headset had shifted the PC's vsync to match. Frame rate, frame sizes and
 the game's GPU time stayed the same, and the server took 49% of one processor core instead of 42.
 None of 44,000 frames differed from what had been sent of them. Over a real cable a Quest 3 then
-received all of 22,700 frames (four minutes); its latency there has not been measured yet.
+received all of 22,700 frames (four minutes), with a present-to-photon of 31 ms.
+
+**From the decoder to the display.** Of those 31 ms (Quest 3, 90 Hz, USB cable, 160 Mbit/s) 6.5 were
+spent decoding, about 6 waiting for the app's next frame, and 19 from there to the photons. The
+encoder and the network take next to nothing, as SteamVR hands a frame over before the vsync it is
+for. What could go without a worse or less smooth picture:
+
+- *Drawing.* The runtime wakes the app so that its GPU work ends about 15 ms before the photons,
+  however long it takes, so a millisecond of drawing is a millisecond of latency. It took 3.6 ms, of
+  which undoing the foveation in the fragment shader was 1.4 and converting the decoder's sRGB
+  values to linear, only for the swapchain to convert them back, was 1. Now a mesh undoes the
+  foveation: each axis is warped by itself, so a grid with its lines where `Foveation::lines` puts
+  them follows the warp to 1/64 of a pixel. And the values are written as they come
+  (`GL_EXT_sRGB_write_control`). 1.5 ms, and the headset's GPU is 24% busy instead of 43. The old
+  and new drawing of the same pictures differ by rounding: at most 2 of 255 steps in the centre and
+  7 at the edges (PSNR over 55 dB).
+- *Handing over.* The decoder's output was looked for every millisecond. A thread of its own waits
+  for it now, and a listener for the picture that follows.
+- *The margin.* SteamVR's vsync is shifted so that pictures arrive shortly before the app looks for
+  them. How shortly was fixed at 6 ms. Now it follows how punctual they are (`client/src/pacing.rs`,
+  which runs and is tested without a headset): 99 in 100 come within 2 ms of their usual time over a
+  cable, so they get 3 ms, and up to 6 if they need it. If they suddenly all come later (a song
+  starts, whose pictures take longer to decode than the dark menu's), the vsync is shifted at once
+  and not just at the next regular correction. The sign for that is that even the most punctual of
+  the last twelve came short: when a busy PC delays half of the pictures for some seconds, shifting
+  does not help.
+- *Waiting for a late one.* If the picture is not there when the app's frame starts, the app waits
+  for it, up to 1.9 ms at 90 Hz, instead of showing the last one again. Of 940 frames that waited,
+  up to 3.4 ms in a test, none missed the display: the compositor needs a frame 12.4 ms before the
+  photons.
+- *After a hiccup* the pictures that are now late are skipped at once. Showing each in turn left all
+  that followed a frame (11 ms) late for a third of a second or more.
+
+Measured with Beat Saber's menu, the head and hands moving as in a recorded song, and the old and
+new app taking turns: present-to-photon went from 31.2 ms (three runs, 31.0-31.3) to 26.8 (five,
+26.6-27.2), the pictures shown a frame late from 61 a minute to 9, the repeated ones from 18 to 11,
+and no display frame was missed. Over Wi-Fi 6 it went from 35.1 to 29.9 ms (one run each). At 120 Hz
+it was 26-28 ms instead of 32, except when the encoder, which needs 8.2 of the 8.3 ms a frame has
+there, fell a frame behind for some seconds, with either app.
+
+Picking the picture up later in every frame does not work: the runtime predicts display times from
+when the app finishes, so a wait counted back from the predicted time feeds on itself, and past a
+certain point the app fell to 10-20 fps. What is left is decoding, 4.7 ms and another 1.1 for every
+100 KB, and the runtime's own 15 ms.
 
 **NVIDIA's Vulkan Video driver** (Windows 596.49, RTX 4060 Laptop GPU) first encoded a
 full-size 4128x2208 frame in 44 ms (22 fps live), while FFmpeg's `hevc_vulkan` on the same GPU
@@ -386,7 +429,7 @@ AV1 encode is a hardware feature: RTX 40+, RX 7000+, Arc / Core Ultra. On older 
 RX 6800) the GUI offers H.264/HEVC only. No software can change that.
 
 **Foveated encoding** (`openlink_protocol::foveation`). The converter can squeeze each eye's
-edges before encoding, and the Quest renderer stretches them back when it draws the picture into
+edges before encoding, and a mesh on the Quest stretches them back when the picture is drawn into
 the (full-size) eye swapchain. Each axis is warped separately: a band around the lens's optical
 axis (where the FOV's tangents are 0, so off center on the Quest's asymmetric FOV) keeps one
 encoded pixel per pixel, and beyond it the size of an encoded pixel grows linearly to about 4

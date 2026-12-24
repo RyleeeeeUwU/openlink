@@ -8,12 +8,15 @@ use ndk::hardware_buffer::HardwareBufferUsage;
 use ndk::media::image_reader::{AcquireResult, Image, ImageFormat, ImageReader};
 use ndk::media::media_codec::{DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection};
 use ndk::media::media_format::MediaFormat;
+use openlink_protocol::time::monotonic_ns;
 use openlink_protocol::video::{Frame, FrameInfo};
+use openlink_client::pacing::{wait_ns, Correction, Pictures};
 use openlink_client::ClientState;
 use openlink_protocol::Codec;
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Images the reader may hand out at once: the backlog, the one on screen and the ones the GPU
@@ -31,90 +34,101 @@ pub struct Picture {
     pub decoded_ns: i64,
 }
 
-/// What the renderer reads: decoded pictures and their metadata.
+/// What the renderer reads: decoded pictures and their metadata. The codec's threads fill it.
 #[derive(Default)]
 pub struct Output {
+    state: Mutex<State>,
+    /// Signalled for every picture that arrives.
+    arrived: Condvar,
+}
+
+#[derive(Default)]
+struct State {
     reader: Option<ImageReader>,
     /// Frames queued into the decoder, oldest first.
     infos: VecDeque<(u32, Picture)>,
-    /// Pictures taken from the reader but not shown yet, oldest first.
-    pending: VecDeque<(Image, Picture)>,
-    /// Since the last [`Output::take_counters`]: pictures dropped from the backlog, and
-    /// pictures with no matching frame info.
-    pub trimmed: u32,
-    pub unmatched: u32,
-    /// Pictures the codec released to the reader, and pictures collected from it.
-    pub released: u32,
-    pub collected: u32,
-    /// Consecutive display frames with more than one picture waiting.
-    behind_frames: u32,
-    /// The last shown picture's stamp (`FrameInfo::present_ns`) and display frames since.
-    last_shown_ns: i64,
-    frames_since_shown: u32,
+    /// Pictures taken from the reader but not shown yet.
+    pictures: Pictures<(Image, Picture)>,
+    counters: Counters,
 }
 
-/// Decoded pictures allowed to wait for display. One picture per display frame keeps motion
-/// smooth when decode times jitter; a longer backlog is latency, so the oldest are dropped.
-const MAX_BACKLOG: usize = 2;
-/// Display frames a standing backlog of pictures that are not late is tolerated before one is
-/// skipped (a late picture is skipped at once, see [`Output::next`]). A picture can arrive
-/// more than a frame ahead of its display frame when SteamVR hands a frame over early, so a
-/// short backlog is not by itself latency; one that stands this long is.
-const CATCH_UP_AFTER: u32 = 30;
+/// What became of the pictures since the last [`Output::take_counters`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Counters {
+    /// Skipped because a newer one was due.
+    pub skipped: u32,
+    /// With no matching frame info.
+    pub unmatched: u32,
+    /// Released to the reader by the codec, and collected from it.
+    pub released: u32,
+    pub collected: u32,
+    /// Display frames that waited for a late picture, and those that got it.
+    pub waited: u32,
+    pub caught: u32,
+}
+
 /// Frame numbers further apart than this belong to different server sessions.
 const RESTART_DISTANCE: i32 = 300;
 
 // SAFETY: AImageReader is thread-safe; access is serialised by the Mutex anyway.
-unsafe impl Send for Output {}
+unsafe impl Send for State {}
 
 impl Output {
-    /// The next decoded picture to show, if one is waiting: the oldest not yet shown, so each
-    /// display frame gets a new picture, skipping ahead only when the backlog grows.
-    /// `period_ns` is the display frame period, which SteamVR's vsync is locked to.
-    pub fn next(&mut self, period_ns: i64) -> Option<(Image, Picture)> {
-        self.collect();
-        self.frames_since_shown = self.frames_since_shown.saturating_add(1);
-        // Each picture is stamped with the SteamVR vsync it was made for, so how many display
-        // frames after the last shown one it belongs on is known. A picture whose display frame
-        // has passed came late: with a newer one waiting, it is skipped now, so a late picture
-        // costs one repeated frame and the stream is back in step on the next. Showing it
-        // instead (oldest first) put every later picture a frame behind until the backlog was
-        // trimmed: in Beat Saber, 8-35 times per 5 s, each a repeat and then a skip.
-        if period_ns > 0 && self.last_shown_ns != 0 {
-            while self.pending.len() > 1 {
-                let steps = (self.pending[0].1.info.present_ns - self.last_shown_ns + period_ns / 2) / period_ns;
-                if steps >= i64::from(self.frames_since_shown) {
-                    break;
-                }
-                self.pending.pop_front();
-                self.trimmed += 1;
-            }
-        }
-        // A backlog that is not late still adds a frame of latency per waiting picture, and
-        // never drains by itself (one in, one out per frame); if it stands, skip one.
-        if self.pending.len() > 1 {
-            self.behind_frames += 1;
-            if self.behind_frames > CATCH_UP_AFTER {
-                self.pending.pop_front();
-                self.trimmed += 1;
-                self.behind_frames = 0;
-            }
-        } else {
-            self.behind_frames = 0;
-        }
-        let next = self.pending.pop_front();
-        if let Some((_, p)) = &next {
-            self.last_shown_ns = p.info.present_ns;
-            self.frames_since_shown = 0;
-        }
-        next
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
     }
 
-    /// Takes every picture the reader has. Called often (from the decoder thread, about every
-    /// millisecond): the codec's output surface keeps only one picture waiting and silently
-    /// replaces it with the next, so collecting only once per display frame lost a picture
-    /// whenever two finished within one frame.
-    pub fn collect(&mut self) {
+    /// The picture for the display frame that started at `woke_ns`, if there is a new one (see
+    /// [`Pictures::next`]). One that is a little late is waited for. `period_ns` is the display
+    /// frame period, which SteamVR's vsync is locked to.
+    pub fn next(&self, woke_ns: i64, period_ns: i64) -> Option<(Image, Picture)> {
+        let mut state = self.lock();
+        state.collect();
+        if state.pictures.worth_waiting() {
+            state.counters.waited += 1;
+            loop {
+                let left = woke_ns + wait_ns(period_ns) - monotonic_ns();
+                if left <= 0 {
+                    break;
+                }
+                state = self.arrived.wait_timeout(state, Duration::from_nanos(left as u64)).unwrap().0;
+                if !state.pictures.worth_waiting() {
+                    state.counters.caught += 1;
+                    break;
+                }
+            }
+        }
+        state.pictures.next(monotonic_ns(), period_ns)
+    }
+
+    /// Drops the image reader once its decoder is gone, and the pictures not shown yet.
+    fn close(&self) {
+        let mut state = self.lock();
+        state.pictures.clear();
+        let reader = state.reader.take();
+        // Only with the lock released: dropping it waits for its listener, which takes the lock.
+        drop(state);
+        drop(reader);
+    }
+
+    /// See [`Pictures::correction`].
+    pub fn correction(&self, period_ns: i64) -> Option<Correction> {
+        self.lock().pictures.correction(monotonic_ns(), period_ns)
+    }
+
+    pub fn take_counters(&self) -> Counters {
+        let mut state = self.lock();
+        let skipped = std::mem::take(&mut state.pictures.skipped);
+        Counters { skipped, ..std::mem::take(&mut state.counters) }
+    }
+}
+
+impl State {
+    /// Takes every picture the reader has. Called for each one that arrives: the codec's output
+    /// surface keeps only one picture waiting and silently replaces it with the next, so
+    /// collecting only once per display frame lost a picture whenever two finished within one
+    /// frame.
+    fn collect(&mut self) {
         while let Some(reader) = self.reader.as_ref() {
             let image = match reader.acquire_next_image() {
                 Ok(AcquireResult::Image(i)) => i,
@@ -124,16 +138,11 @@ impl Output {
                     break;
                 }
             };
-            self.collected += 1;
+            self.counters.collected += 1;
             match self.picture_for(&image) {
-                Some(p) => self.pending.push_back((image, p)),
-                None => self.unmatched += 1,
+                Some(p) => self.pictures.arrived(p.info.present_ns, monotonic_ns(), (image, p)),
+                None => self.counters.unmatched += 1,
             }
-        }
-        // One more than the display backlog: the renderer pops one right after.
-        while self.pending.len() > MAX_BACKLOG + 1 {
-            self.pending.pop_front();
-            self.trimmed += 1;
         }
     }
 
@@ -150,62 +159,74 @@ impl Output {
             _ => return None,
         };
         if picture.decoded_ns == 0 {
-            picture.decoded_ns = openlink_protocol::time::monotonic_ns();
+            picture.decoded_ns = monotonic_ns();
         }
         Some(picture)
     }
 }
 
-pub fn spawn(frames: Receiver<Frame>, client: Arc<Mutex<ClientState>>, output: Arc<Mutex<Output>>) {
+/// The codec, used by two threads: one feeds it, the other takes what it finishes.
+struct Shared(MediaCodec);
+
+// SAFETY: AMediaCodec hands every call to its own thread, and allows one thread waiting for an
+// input buffer and one waiting for output at the same time.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+/// A running decoder and the thread that releases its output.
+struct Decoder {
+    codec: Arc<Shared>,
+    /// Width, height and codec.
+    made_for: (u32, u32, Codec),
+    stop: Arc<AtomicBool>,
+    releaser: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.releaser.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub fn spawn(frames: Receiver<Frame>, client: Arc<Mutex<ClientState>>, output: Arc<Output>) {
     std::thread::Builder::new()
         .name("decoder".into())
         .spawn(move || {
-            let mut decoder: Option<(MediaCodec, (u32, u32, Codec))> = None;
-            loop {
-                // Short timeout: this loop also releases finished pictures to the renderer.
-                let frame = match frames.recv_timeout(Duration::from_millis(1)) {
-                    Ok(f) => Some(f),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                };
-                if let Some(frame) = frame {
-                    let Some(cfg) = client.lock().unwrap().welcome.clone() else { continue };
-                    // The coded picture: smaller than the eyes are shown at when foveated.
-                    let (eye_w, eye_h) = cfg.coded_eye_size();
-                    let want = (2 * eye_w, eye_h, cfg.codec);
-                    if decoder.as_ref().is_none_or(|(_, have)| *have != want) {
-                        if !frame.info.idr {
-                            continue; // a new decoder must start at an IDR
-                        }
-                        decoder = None;
-                        {
-                            let mut out = output.lock().unwrap();
-                            out.pending.clear();
-                            out.reader = None;
-                        }
-                        match create(want, &output) {
-                            Ok(c) => decoder = Some((c, want)),
-                            Err(e) => {
-                                log::error!("decoder: {e}");
-                                continue;
-                            }
-                        }
+            let mut decoder: Option<Decoder> = None;
+            for frame in frames {
+                let Some(cfg) = client.lock().unwrap().welcome.clone() else { continue };
+                // The coded picture: smaller than the eyes are shown at when foveated.
+                let (eye_w, eye_h) = cfg.coded_eye_size();
+                let want = (2 * eye_w, eye_h, cfg.codec);
+                if decoder.as_ref().is_none_or(|d| d.made_for != want) {
+                    if !frame.info.idr {
+                        continue; // a new decoder must start at an IDR
                     }
-                    let (codec, _) = decoder.as_ref().unwrap();
-                    let queued_ns = openlink_protocol::time::monotonic_ns();
-                    if let Err(e) = queue(codec, &frame) {
-                        log::warn!("decoder input: {e}");
-                    } else {
-                        let picture =
-                            Picture { info: frame.info, received_ns: frame.received_ns, queued_ns, decoded_ns: 0 };
-                        output.lock().unwrap().infos.push_back((frame.number, picture));
+                    decoder = None;
+                    output.close();
+                    match create(want, &output) {
+                        Ok(d) => decoder = Some(d),
+                        Err(e) => {
+                            log::error!("decoder: {e}");
+                            continue;
+                        }
                     }
                 }
-                if let Some((codec, _)) = &decoder {
-                    drain(codec, &output);
-                    output.lock().unwrap().collect();
+                let codec = &decoder.as_ref().unwrap().codec.0;
+                let picture =
+                    Picture { info: frame.info, received_ns: frame.received_ns, queued_ns: monotonic_ns(), decoded_ns: 0 };
+                // Before the codec has the frame: its output comes on another thread.
+                output.lock().infos.push_back((frame.number, picture));
+                if let Err(e) = queue(codec, &frame) {
+                    log::warn!("decoder input: {e}");
+                    output.lock().infos.retain(|(n, _)| *n != frame.number);
                 }
             }
+            drop(decoder);
+            output.close();
         })
         .expect("spawn decoder thread");
 }
@@ -226,8 +247,9 @@ pub fn supported() -> Vec<Codec> {
         .collect()
 }
 
-fn create((width, height, codec): (u32, u32, Codec), output: &Mutex<Output>) -> Result<MediaCodec, String> {
-    let reader = ImageReader::new_with_usage(
+fn create(wanted: (u32, u32, Codec), output: &Arc<Output>) -> Result<Decoder, String> {
+    let (width, height, codec) = wanted;
+    let mut reader = ImageReader::new_with_usage(
         width as i32,
         height as i32,
         ImageFormat::PRIVATE,
@@ -236,6 +258,18 @@ fn create((width, height, codec): (u32, u32, Codec), output: &Mutex<Output>) -> 
     )
     .map_err(|e| format!("AImageReader: {e:?}"))?;
     let window = reader.window().map_err(|e| format!("AImageReader window: {e:?}"))?;
+    // Pictures are collected the moment they arrive. Looking for them every millisecond
+    // instead handed each over half a millisecond late on average, which its margin has to
+    // cover, and woke the processor a thousand times a second.
+    let listening = Arc::downgrade(output);
+    reader
+        .set_image_listener(Box::new(move |_| {
+            if let Some(output) = listening.upgrade() {
+                output.lock().collect();
+                output.arrived.notify_all();
+            }
+        }))
+        .map_err(|e| format!("AImageReader listener: {e:?}"))?;
     let decoder = MediaCodec::from_decoder_type(mime(codec)).ok_or_else(|| format!("no {} decoder", mime(codec)))?;
     let mut format = MediaFormat::new();
     format.set_str("mime", mime(codec));
@@ -253,14 +287,26 @@ fn create((width, height, codec): (u32, u32, Codec), output: &Mutex<Output>) -> 
     decoder
         .configure(&format, Some(&window), MediaCodecDirection::Decoder)
         .map_err(|e| format!("configure: {e:?}"))?;
+    output.lock().reader = Some(reader);
     decoder.start().map_err(|e| format!("start: {e:?}"))?;
     log::info!(
         "decoder: {} {width}x{height} ({})",
         mime(codec),
         decoder.name().unwrap_or_default()
     );
-    output.lock().unwrap().reader = Some(reader);
-    Ok(decoder)
+    let (codec, stop) = (Arc::new(Shared(decoder)), Arc::new(AtomicBool::new(false)));
+    let releaser = std::thread::Builder::new()
+        .name("decoder output".into())
+        .spawn({
+            let (codec, stop, output) = (codec.clone(), stop.clone(), output.clone());
+            move || {
+                while !stop.load(Ordering::Acquire) {
+                    release(&codec.0, &output);
+                }
+            }
+        })
+        .map_err(|e| format!("output thread: {e}"))?;
+    Ok(Decoder { codec, made_for: wanted, stop, releaser: Some(releaser) })
 }
 
 fn queue(codec: &MediaCodec, frame: &Frame) -> Result<(), String> {
@@ -283,29 +329,27 @@ fn queue(codec: &MediaCodec, frame: &Frame) -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))
 }
 
-/// Sends every finished picture to the image reader.
-fn drain(codec: &MediaCodec, output: &Mutex<Output>) {
-    loop {
-        match codec.dequeue_output_buffer(Duration::ZERO) {
-            Ok(DequeuedOutputBufferInfoResult::Buffer(b)) => {
-                let number = b.info().presentation_time_us() as u32;
-                let now = openlink_protocol::time::monotonic_ns();
-                let mut out = output.lock().unwrap();
-                out.released += 1;
-                if let Some((_, p)) = out.infos.iter_mut().find(|(n, _)| *n == number) {
-                    p.decoded_ns = now;
-                }
-                drop(out);
-                if let Err(e) = codec.release_output_buffer(b, true) {
-                    log::warn!("release output: {e:?}");
-                }
+/// Waits a moment for the next finished picture and sends it to the image reader.
+fn release(codec: &MediaCodec, output: &Output) {
+    match codec.dequeue_output_buffer(Duration::from_millis(20)) {
+        Ok(DequeuedOutputBufferInfoResult::Buffer(b)) => {
+            let number = b.info().presentation_time_us() as u32;
+            let now = monotonic_ns();
+            let mut state = output.lock();
+            state.counters.released += 1;
+            if let Some((_, p)) = state.infos.iter_mut().find(|(n, _)| *n == number) {
+                p.decoded_ns = now;
             }
-            Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => return,
-            Ok(_) => {} // format/buffers changed: nothing to do with surface output
-            Err(e) => {
-                log::warn!("decoder output: {e:?}");
-                return;
+            drop(state);
+            if let Err(e) = codec.release_output_buffer(b, true) {
+                log::warn!("release output: {e:?}");
             }
+        }
+        // Nothing within the time, or format/buffers changed: nothing to do with surface output.
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!("decoder output: {e:?}");
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }

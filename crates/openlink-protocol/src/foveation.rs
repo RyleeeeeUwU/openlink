@@ -20,8 +20,8 @@
 //! `1 + a l = 2 e / l - 1` at the edge, the side ends exactly at the image edge, and both
 //! directions have a closed form (the forward one, `d = 2 s / (1 + sqrt(1 + 2 a s))`, is the
 //! quadratic formula arranged to stay exact as `a` goes to 0). The server's converter
-//! (`rgba_to_nv12.comp`) uses `s(d)`, the Quest renderer (`render.rs`) `d(s)`; both mirror
-//! [`Foveation::to_full`] and [`Foveation::to_coded`], which the tests pin.
+//! (`rgba_to_nv12.comp`) uses `s(d)` and mirrors [`Foveation::to_full`]; the Quest renderer
+//! (`render.rs`) draws `d(s)` as a mesh cut along [`Foveation::lines`]. The tests pin both.
 //!
 //! The parameters travel with every frame ([`crate::video::FrameInfo::foveation`]), so the
 //! headset unwarps each picture exactly as it was warped, even while a new setting takes over.
@@ -125,6 +125,44 @@ impl Foveation {
             let a = self.axis(eye, i);
             a.to_full(p[i] * a.coded).0 / a.full
         })
+    }
+
+    /// Where to cut an axis (0 across, 1 down) into straight pieces: positions `[full, encoded]`
+    /// in fractions, from one edge of the view to the other, between which a straight line stays
+    /// within `tolerance` encoded pixels of [`Self::to_coded`].
+    ///
+    /// The headset draws the picture as a mesh with these lines, so its GPU only has to
+    /// interpolate. Working the mapping out for every pixel instead was most of its work: on a
+    /// Quest 3 (two eyes of 3172x3428) 1.4 of the 3.6 ms per frame, which the runtime also adds
+    /// to the picture's age, as it starts the app's frame that much earlier.
+    pub fn lines(&self, eye: usize, axis: usize, tolerance: f32) -> Vec<[f32; 2]> {
+        let a = self.axis(eye, axis);
+        // The cuts of one side, `e` full and `l` encoded pixels long: distances from the band,
+        // full and encoded. A straight piece errs most where the mapping bends most, next to the
+        // band. With z = 1 + g d the full pixels per encoded pixel there, a piece between two
+        // values of sqrt(z) that lie h apart errs by h^2 / (2 g) wherever it is, so equal steps
+        // of sqrt(z) spend the error evenly and need the fewest cuts.
+        let cuts = |(e, l): (f32, f32)| -> Vec<(f32, f32)> {
+            if e <= 0.0 {
+                return Vec::new();
+            }
+            let g = growth(e, l);
+            let end = (1.0 + g * l).sqrt();
+            let pieces = ((end - 1.0) / (2.0 * g * tolerance).sqrt().max(f32::MIN_POSITIVE)).ceil().max(1.0);
+            let mut v: Vec<_> = (1..pieces as usize)
+                .map(|i| {
+                    let d = ((1.0 + (end - 1.0) * i as f32 / pieces).powi(2) - 1.0) / g;
+                    (d + g * d * d / 2.0, d)
+                })
+                .collect();
+            v.push((e, l));
+            v
+        };
+        let [before, after] = a.sides().map(cuts);
+        let (b1, c1) = (a.b0 + a.band, a.c0 + a.band);
+        let points = before.iter().rev().map(|&(s, d)| (a.b0 - s, a.c0 - d));
+        let points = points.chain([(a.b0, a.c0), (b1, c1)]).chain(after.iter().map(|&(s, d)| (b1 + s, c1 + d)));
+        points.map(|(x, g)| [x / a.full, g / a.coded]).collect()
     }
 
     /// How far toward the edge of the view the point at `p` in the encoded eye picture
@@ -263,6 +301,39 @@ mod tests {
                         let g = a.to_coded(a.b0 + i as f32 + 0.5);
                         assert!((g - (a.c0 + i as f32 + 0.5)).abs() < 1e-3, "{fraction} {eye} {axis} {i}: {g}");
                         assert!((g - 0.5).fract().abs() < 1e-3);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_lines_follow_the_mapping() {
+        const TOLERANCE: f32 = 1.0 / 64.0;
+        // The Quest 3's panel and its SteamVR 100% size.
+        for (full, fraction) in [(PANEL, 0.5), ((3172, 3428), 0.05), ((3172, 3428), 0.25), ((3172, 3428), 0.9)] {
+            let f = Foveation::new(fraction, &quest3(), full).unwrap();
+            for eye in 0..2 {
+                for axis in 0..2 {
+                    let a = f.axis(eye, axis);
+                    let lines = f.lines(eye, axis, TOLERANCE);
+                    // From edge to edge, each line further along than the last, and few enough.
+                    let (first, last) = (lines[0], lines[lines.len() - 1]);
+                    assert!(first.iter().all(|v| v.abs() < 1e-6) && last.iter().all(|v| (v - 1.0).abs() < 1e-6), "{first:?} {last:?}");
+                    assert!(lines.windows(2).all(|w| w[1][0] > w[0][0] && w[1][1] > w[0][1]), "{lines:?}");
+                    assert!(lines.len() < 200, "{fraction}: {} lines", lines.len());
+                    // What the GPU interpolates at every pixel's center is where the pixel is.
+                    let mut i = 0;
+                    for x in 0..f.full[axis] {
+                        let x = x as f32 + 0.5;
+                        while lines[i + 1][0] * a.full < x {
+                            i += 1;
+                        }
+                        let ([x0, g0], [x1, g1]) = (lines[i], lines[i + 1]);
+                        let g = (g0 + (g1 - g0) * (x / a.full - x0) / (x1 - x0)) * a.coded;
+                        let off = (g - a.to_coded(x)).abs();
+                        let in_band = x > a.b0 && x < a.b0 + a.band;
+                        assert!(off < if in_band { 2e-3 } else { TOLERANCE * 1.05 + 2e-3 }, "{fraction} {eye} {axis} {x}: off by {off}");
                     }
                 }
             }

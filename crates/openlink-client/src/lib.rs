@@ -14,6 +14,8 @@
 //! The microphone goes the other way through [`Client::microphone`], from whatever thread the
 //! platform records on.
 
+pub mod pacing;
+
 use openlink_protocol::{
     self as proto,
     audio::{self, JitterBuffer, Packetizer},

@@ -77,7 +77,9 @@ What the rows mean:
   statistics window shows how many. Expect small distortions around the edges of fast objects.
 - **High performance:** measured on an RX 6800 under Windows: convert 1–1.6 ms and encode
   10.3 ms per frame, overlapped (3.3 ms encode with foveated encoding). An RTX 4060 Laptop GPU
-  encodes a full-size frame (4128x2208, 120 Mbit/s) in 5.7 ms (`--encode-selftest`). Every
+  encodes a full-size frame (4128x2208, 120 Mbit/s) in 5.7 ms (`--encode-selftest`). The
+  present-to-photon latency of a Quest 3 at 90 Hz and 160 Mbit/s (RX 6800, Windows) is 27 ms over
+  a USB cable and 30 ms over Wi-Fi 6. Every
   frame carries Reed-Solomon parity (5% on a clean link, up to 40% while it loses packets), so
   the headset rebuilds lost packets instead of freezing until the next keyframe: with 2% of the
   packets thrown away at random, 85% of frames needed rebuilding and 6 in 3400 could not be.
