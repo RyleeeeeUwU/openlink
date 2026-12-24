@@ -15,6 +15,16 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ $# -eq 0 ] || { echo "usage: scripts/package.sh" >&2; exit 2; }
 
 cd "$ROOT"
+# rustc writes the paths of source files into the program (for panic messages), and with them the
+# builder's account name, which testers have no use for. The separator is what cargo expects: paths
+# may contain spaces.
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo"$'\x1f'"--remap-path-prefix=$ROOT=openlink"
+warn_personal_path() { # warn_personal_path FILE...
+    for f in "$@"; do
+        if grep -qaF "$HOME/" "$f"; then echo "warning: $f contains the path $HOME" >&2; fi
+    done
+}
+
 CRATE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 COMMIT="$(git rev-parse --short HEAD)"
 # Only changes to what is built count (not these packaging scripts).
@@ -69,6 +79,7 @@ driver_dir "$L" linux64 target/release/libdriver_openlink.so
 mv "$L/driver/openlink/bin/linux64/libdriver_openlink.so" "$L/driver/openlink/bin/linux64/driver_openlink.so"
 # Debug info is large; the symbols stay, so crash stacks still name functions.
 strip --strip-debug "$L/openlink" "$L/driver/openlink/bin/linux64/driver_openlink.so"
+warn_personal_path "$L/openlink" "$L/driver/openlink/bin/linux64/driver_openlink.so"
 cp scripts/release/install-driver.sh scripts/release/README-linux.txt "$L/"
 mv "$L/README-linux.txt" "$L/README.txt"
 chmod +x "$L/openlink" "$L/install-driver.sh"

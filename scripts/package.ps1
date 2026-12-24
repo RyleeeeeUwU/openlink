@@ -16,6 +16,18 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 }
 
+# rustc writes the paths of source files into the program (for panic messages), and with them the
+# builder's account name, which testers have no use for. The separator is what cargo expects: paths
+# may contain spaces.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$root=openlink") -join [char]0x1f
+
+# Stops the build if the account's folder is in there all the same.
+function Assert-NoPersonalPath([string]$File) {
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Resolve-Path $File)))
+    if ($text.Contains($env:USERPROFILE, 'OrdinalIgnoreCase')) { throw "$File contains the path $env:USERPROFILE" }
+}
+
 $crateVersion = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
 $commit = (git rev-parse --short HEAD).Trim()
 # Only changes to what is built count (not the packaging scripts).
@@ -25,6 +37,8 @@ $protocol = (Select-String -Path crates\openlink-protocol\src\lib.rs -Pattern 'p
 
 cargo build --release -p openlink-server -p openlink-driver
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Assert-NoPersonalPath target\release\openlink.exe
+Assert-NoPersonalPath target\release\driver_openlink.dll
 
 $out = Join-Path $root 'dist\release'
 $name = "openlink-$version-windows-x86_64"

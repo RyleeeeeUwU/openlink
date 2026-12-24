@@ -62,11 +62,24 @@ if (-not (Test-Path $loader)) {
     } finally { $zip.Dispose() }
 }
 
+# rustc writes the paths of source files into the program (for panic messages), and with them the
+# builder's account name, which testers have no use for. The separator is what cargo expects: paths
+# may contain spaces.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$root=openlink") -join [char]0x1f
+
+# Stops the build if the account's folder is in there all the same.
+function Assert-NoPersonalPath([string]$File) {
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Resolve-Path $File)))
+    if ($text.Contains($env:USERPROFILE, 'OrdinalIgnoreCase')) { throw "$File contains the path $env:USERPROFILE" }
+}
+
 Push-Location $root
 try {
     $cargoArgs = @('ndk', '-t', 'arm64-v8a', '-P', '32', 'build', '-p', 'openlink-quest')
     if (-not $DebugBuild) { $cargoArgs += '--release' }
     Invoke-Checked cargo $cargoArgs
+    if (-not $DebugBuild) { Assert-NoPersonalPath "target\aarch64-linux-android\release\libopenlink_quest.so" }
 
     $out = Join-Path $root 'target\quest'
     New-Item -ItemType Directory -Force $out | Out-Null

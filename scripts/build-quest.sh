@@ -39,6 +39,16 @@ if [ ! -f "$LOADER" ]; then
 fi
 
 cd "$ROOT"
+# rustc writes the paths of source files into the program (for panic messages), and with them the
+# builder's account name, which testers have no use for. The separator is what cargo expects: paths
+# may contain spaces.
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo"$'\x1f'"--remap-path-prefix=$ROOT=openlink"
+warn_personal_path() { # warn_personal_path FILE...
+    for f in "$@"; do
+        if grep -qaF "$HOME/" "$f"; then echo "warning: $f contains the path $HOME" >&2; fi
+    done
+}
+
 CARGO_FLAGS=()
 [ "$PROFILE" = release ] && CARGO_FLAGS+=(--release)
 cargo ndk -t arm64-v8a -P 32 build -p openlink-quest "${CARGO_FLAGS[@]}"
@@ -48,6 +58,7 @@ STAGE="$OUT/stage"
 rm -rf "$STAGE"; mkdir -p "$STAGE/lib/arm64-v8a"
 cp "target/aarch64-linux-android/$PROFILE/libopenlink_quest.so" "$STAGE/lib/arm64-v8a/"
 cp "$LOADER" "$STAGE/lib/arm64-v8a/"
+[ "$PROFILE" = debug ] || warn_personal_path "$STAGE/lib/arm64-v8a/libopenlink_quest.so"
 
 # The icon is the only resource.
 "$AAPT2" compile --dir crates/openlink-quest/android/res -o "$OUT/resources.zip"
