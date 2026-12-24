@@ -159,7 +159,7 @@ struct Shared {
     idr: Mutex<IdrState>,
     /// When recent frames started going out on the network (present time, send start, both
     /// PC clock), so the headset's report of a frame splits its latency into the PC's share
-    /// and the network's.
+    /// and the network's. For one sent while it is being encoded, the end of the encode counts.
     sent: Mutex<std::collections::VecDeque<(i64, i64)>>,
     /// The bitrate and parity the video uses now (`abr.rs`).
     abr: Mutex<Abr>,
@@ -227,7 +227,8 @@ impl HeadsetLink {
         self.sock.send_to(datagram, to).map(|_| ())
     }
 
-    /// Notes that the frame presented at `present_ns` started going out at `send_ns`.
+    /// Notes that the frame presented at `present_ns` started going out at `send_ns` or, if it
+    /// goes out while it is being encoded, was complete then.
     pub fn note_sent(&self, present_ns: i64, send_ns: i64) {
         let mut sent = self.shared.sent.lock().unwrap();
         // A quarter of a second of frames at the highest refresh rate: frames are reported
@@ -786,8 +787,9 @@ struct SecondStats {
     since: Instant,
     /// Per displayed frame, as in [`LatencyMeter`].
     stages: Vec<[i64; 4]>,
-    /// Per displayed frame whose send time is known: present to send start (convert, encode
-    /// and waiting for the sender) and send start to complete on the headset (the network).
+    /// Per displayed frame whose send time ([`HeadsetLink::note_sent`]) is known: present to then
+    /// (convert, encode and waiting for the sender) and then to complete on the headset (the
+    /// network).
     split: Vec<(i64, i64)>,
     displayed: u32,
     idr_requests: u32,

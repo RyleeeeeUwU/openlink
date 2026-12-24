@@ -166,7 +166,7 @@ is cached for the next SteamVR start, before a headset connects.
 | Import | D3D11 opens the textures and copies each frame into NT-handle textures Vulkan imports | Vulkan imports the fds directly |
 | Colour convert | compute shader to NV12 (Vulkan) | same |
 | Encode | Vulkan Video H.265, QP per frame chosen by the server; NVENC/AMF planned | Vulkan Video H.265, CBR (pipelined on AMD and NVIDIA); VA-API/NVENC planned |
-| Transport | UDP, Reed-Solomon parity per 48 datagrams, adaptive bitrate | same |
+| Transport | UDP, Reed-Solomon parity per 48 datagrams, adaptive bitrate; over USB from an AMD GPU, sent while still being encoded | the same, sent once encoded |
 | Decode | `AMediaCodec` in low-latency mode on the Quest | same |
 | Display | OpenXR swapchain plus reprojection with the render pose | same |
 
@@ -328,6 +328,31 @@ the encoder works around, all gated on AMD under Windows (`encode::Quirks`):
   pipeline too; RADV had encoded in sequence, and with a 40% foveation band (10.2 ms encode
   on an RX 6800) skipped frames at 90 Hz.
 
+**Sending while encoding.** Over a USB cable a frame used to be encoded (9 ms on an RX 6800) and
+only then sent, which the pacing ("Freezes over USB" below) spreads over another 4 ms. But AMD's
+Windows driver writes the bitstream into our buffer front to back while it encodes: of a 3520x1888
+frame the first percent is there after 1.5 ms, half after 5-6 ms and the last byte after 8.5, 0.4 ms
+before the fence signals. So the finisher thread looks at the buffer about every half millisecond
+(`Pending::finish_in_parts`) and hands what is new to the sender, and little is left to send when
+the encode ends.
+
+- *How far the encoder has got* shows in the buffer, which is zeroed before every encode: three
+  zero bytes in a row cannot occur inside a NAL unit, so where they do, nothing has been written
+  yet. The size in the driver's feedback query tells when the frame is complete.
+- *Vulkan promises none of this* before the fence, so it is only done with drivers it was measured
+  on (`Quirks::written_in_order`), and when the fence has signalled every frame is compared with
+  what was sent of it. Should they differ, the encoder starts again with an IDR and frames are
+  sent complete from then on. The bitstream is the same to the bit either way.
+- *Not over Wi-Fi*, which gets a frame out in 1.5 ms anyway, and where many small parts would take
+  more of the air than one burst.
+
+Measured with Beat Saber in SteamVR and a simulated Quest 3 on the same PC (160 Mbit/s, 90 Hz,
+210 KB a frame): frames were complete on the headset 4.0 ms earlier, and present-to-photon went from
+35.1 to 31.3 ms once the headset had shifted the PC's vsync to match. Frame rate, frame sizes and
+the game's GPU time stayed the same, and the server took 49% of one processor core instead of 42.
+None of 44,000 frames differed from what had been sent of them. Over a real cable a Quest 3 then
+received all of 22,700 frames (four minutes); its latency there has not been measured yet.
+
 **NVIDIA's Vulkan Video driver** (Windows 596.49, RTX 4060 Laptop GPU) first encoded a
 full-size 4128x2208 frame in 44 ms (22 fps live), while FFmpeg's `hevc_vulkan` on the same GPU
 and source did the same frame in under 9 ms. The differences, also in `encode::Quirks`:
@@ -451,18 +476,25 @@ driver took 17 s for an earlier version of the search, which froze the stream.
 
 ## Error correction and adaptive bitrate
 
-**Error correction.** A frame's datagrams (`protocol/src/video.rs`) form blocks of 48, each
+**Error correction.** A frame's datagrams (`protocol/src/video.rs`) form blocks of up to 48, each
 with its parity: a systematic Reed-Solomon erasure code over GF(2^8) with a Cauchy
-matrix (`protocol/src/fec.rs`), so any 48 of a block's datagrams rebuild it. Without parity, one
+matrix (`protocol/src/fec.rs`), so any 48 datagrams of a block of 48 rebuild it. Without parity, one
 lost datagram made the frame undecodable and every frame after it useless until an IDR, which
 is several times a normal frame and so often lost too on the link that lost the first one.
-The headset completes a block as soon as it has 48 of its datagrams and ignores parity that
+The headset completes a block as soon as it has enough of its datagrams and ignores parity that
 arrives after its frame is complete. Encoding is a few multiply-adds per byte from a
 64 KB table; rebuilding is Gauss-Jordan on at most a 20x20 matrix and only runs on loss.
 
-The blocks go out interleaved, all data before all parity, so a burst of lost datagrams is
-shared between them. Sent block after block, as at first, a burst of 4 in one block was beyond
-the 5% parity of a clean link (3 for 48), however little the rest of the frame had lost.
+The data goes out in order, then all parity, and both are dealt out to the blocks in turn, so a
+burst of lost datagrams is shared between them. Sent block after block, as at first, a burst of 4
+in one block was beyond the 5% parity of a clean link (3 for 48), however little the rest of the
+frame had lost. Dealing also makes the blocks equally large. While they were filled up one after the
+other, a 207 KB frame's last had 6 datagrams and a single one of parity: in a simulation at 2% loss
+one such frame in 170 could not be rebuilt, and none of 4300 with equal blocks.
+
+How many blocks a frame has follows from its length, which is not known yet when it goes out while
+it is being encoded. The receiver sorts what has arrived into blocks once the last data datagram or
+the parity tells it the length.
 
 **Freezes over USB.** In a 286 s log from a Quest 3 on the USB network link (160 Mbit/s, 90 Hz)
 the picture froze for 4-8 frames about every 10 seconds. Losses came with large frames: 1 of
@@ -525,7 +557,8 @@ stream from figures measured where that stage runs, gathered in `server/src/stat
 - **Network and headset**: the headset sends its cumulative video counters every second
   (`HeadsetMessage::VideoStats`); the session turns them into rates. Each `FrameDisplayed`
   splits present-to-photons into stages. The network's share is measured from the moment the
-  sender starts putting the frame on the network (`HeadsetLink::note_sent`) to its arrival.
+  sender starts putting the frame on the network (`HeadsetLink::note_sent`) to its arrival, or
+  from the end of the encode if the frame goes out during it.
   Subtracting the encoder's average time from the first stage instead gave nonsense: a frame's
   `present_ns` is the vsync it is presented *for*, up to a frame after the present itself.
 

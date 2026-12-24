@@ -118,7 +118,8 @@ pub struct LatencyStats {
     pub frames: usize,
     pub total_ms: f32,
     pub total_p95_ms: f32,
-    /// Present to the frame starting to go out: convert, encode, and waiting for the sender.
+    /// Present to the frame starting to go out: convert, encode, and waiting for the sender. To
+    /// the end of the encode if it goes out during it.
     pub pc_ms: f32,
     /// From then to the frame complete on the headset: pacing its datagrams onto the network,
     /// the network, and the headset's network stack.

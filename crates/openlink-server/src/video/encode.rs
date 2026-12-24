@@ -18,6 +18,7 @@ use super::qp_map;
 use super::vk::{check, Context, Result};
 use ash::vk;
 use ash::vk::native::*;
+use std::time::{Duration, Instant};
 
 const NO_REFERENCE_PICTURE: u8 = 0xFF;
 const BITSTREAM_SIZE: u64 = 16 << 20;
@@ -74,6 +75,13 @@ struct Quirks {
     /// finisher thread sends each frame the moment its encode completes. Other vendors (Intel,
     /// untested) encode in sequence.
     pub pipelined: bool,
+    /// The bitstream appears in our buffer, front to back, while the encoder is still at work,
+    /// so it can be read and sent before the encode is complete ([`Pending::finish_in_parts`]).
+    /// Vulkan promises nothing about the buffer before the fence, so this is only for drivers it
+    /// was measured on, and what was read is compared with the finished bitstream every time.
+    /// AMD's Windows driver (RX 6800, 3520x1888, 8.9 ms an encode): the first percent is there
+    /// after 1.5 ms, half after 5-6 ms, the last byte 0.4 ms before the fence.
+    written_in_order: bool,
 }
 
 impl Quirks {
@@ -94,20 +102,24 @@ impl Quirks {
             min_cb_log2: if nvidia { 4 } else { 3 },
             reference_pattern_flat: cfg!(target_os = "linux") && !nvidia,
             pipelined: cfg!(windows) || nvidia || amd,
+            written_in_order: amd_windows,
         }
     }
 }
 
-/// An encode in flight, finished with [`Pending::finish`] (on any thread).
+/// An encode in flight, finished with [`Pending::finish`] or [`Pending::finish_in_parts`] (on any
+/// thread).
 pub struct Pending {
     device: ash::Device,
     fence: vk::Fence,
     query_pool: vk::QueryPool,
     bitstream: *const u8,
+    /// What the feedback query said before the encode started ([`Self::complete_at`]).
+    feedback_before: Option<Feedback>,
     /// VPS/SPS/PPS to put in front, for an IDR.
     headers: Option<Vec<u8>>,
     pub idr: bool,
-    pub submitted: std::time::Instant,
+    pub submitted: Instant,
 }
 
 // SAFETY: Vulkan handles and a pointer into persistently mapped memory. Only one thread uses
@@ -119,38 +131,177 @@ pub struct FinishError {
     pub message: String,
     /// The GPU timed out or the device was lost.
     pub lost: bool,
+    /// Bytes handed out by [`Pending::finish_in_parts`] are not the ones the encode ended with.
+    pub torn: bool,
+}
+
+/// How long [`Pending::finish_in_parts`] sleeps between two looks at the bitstream. Windows
+/// makes about half a millisecond of it.
+const LOOK_INTERVAL: Duration = Duration::from_micros(250);
+/// This close to when the encode should be complete it looks all the time instead, so the end of
+/// the frame does not wait for a sleep to end.
+const LOOK_CLOSELY: Duration = Duration::from_micros(600);
+/// It gives up looking after this long and waits for the fence.
+const LOOK_LIMIT: Duration = Duration::from_millis(50);
+/// Bytes before the first unwritten one that are not trusted yet (a cache line).
+const UNSETTLED: usize = 64;
+/// Smallest part worth handing out: four datagrams.
+const SMALLEST_PART: usize = 4 * openlink_protocol::video::PAYLOAD_LEN;
+
+/// How far the encoder has got with the NAL unit it writes, front to back, into the `len` bytes
+/// at `mem`, which were zero before: the offset of the first byte not written yet, or 0 if there
+/// is nothing yet. Everything up to `from` is known to be written.
+///
+/// Three zero bytes in a row do not occur inside a NAL unit (an emulation prevention byte goes in
+/// between), so where they do, nothing has been written, and the last byte of a NAL unit is
+/// never zero.
+///
+/// # Safety
+/// `mem` must be valid for reads of `len` bytes and aligned to 8. Others may write to it.
+unsafe fn written(mem: *const u8, len: usize, from: usize) -> usize {
+    const START_CODE: usize = 4;
+    let (mut at, mut zeros) = (from.max(START_CODE), 0);
+    while at < len {
+        if at % 8 == 0 && at + 8 <= len {
+            // SAFETY: in bounds and aligned; volatile, as the GPU writes here meanwhile.
+            let word = unsafe { mem.add(at).cast::<u64>().read_volatile() };
+            // None of the eight bytes is zero, as in most of a bitstream.
+            if word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080 == 0 {
+                (at, zeros) = (at + 8, 0);
+                continue;
+            }
+        }
+        // SAFETY: as above.
+        zeros = if unsafe { mem.add(at).read_volatile() } == 0 { zeros + 1 } else { 0 };
+        at += 1;
+        if zeros == 3 {
+            break;
+        }
+    }
+    let end = at - zeros;
+    if end <= START_CODE {
+        0
+    } else {
+        end
+    }
 }
 
 impl Pending {
-    /// Waits for the encode (bounded) and returns its Annex B bitstream.
-    pub fn finish(self) -> std::result::Result<Vec<u8>, FinishError> {
-        let d = &self.device;
-        let fail = |message: String, lost: bool| FinishError { message, lost };
-        // SAFETY: our fence, query pool and mapped bitstream (see `Send` above).
-        unsafe {
-            match super::vk::wait_bounded(d, &[self.fence], "encode") {
-                Ok(()) => d.reset_fences(&[self.fence]).map_err(|e| fail(format!("vkResetFences: {e:?}"), false))?,
-                Err(e) => {
-                    let lost = matches!(e, vk::Result::TIMEOUT | vk::Result::ERROR_DEVICE_LOST);
-                    return Err(fail(format!("encode: {e:?}"), lost));
-                }
-            }
-            // No WAIT: the fence has signalled, so the feedback is written or never will be
-            // (RADV busy-polls for it, and gives up only after its own long timeout).
-            // One element = one query: ash passes the slice length as the query count.
-            let mut result = [Feedback::default()];
-            d.get_query_pool_results(self.query_pool, 0, &mut result, vk::QueryResultFlags::WITH_STATUS_KHR)
-                .map_err(|e| fail(format!("vkGetQueryPoolResults (encode feedback): {e:?}"), false))?;
-            let Feedback { offset, size, status } = result[0];
-            if status <= 0 {
-                return Err(fail(format!("encode failed with query status {status}"), false));
-            }
-            let headers = self.headers.unwrap_or_default();
-            let mut out = Vec::with_capacity(size as usize + headers.len());
-            out.extend_from_slice(&headers);
-            out.extend_from_slice(std::slice::from_raw_parts(self.bitstream.add(offset as usize), size as usize));
-            Ok(out)
+    fn fail(message: String) -> FinishError {
+        FinishError { message, lost: false, torn: false }
+    }
+
+    /// The feedback query's result, if there is one.
+    fn feedback(&self) -> std::result::Result<Feedback, vk::Result> {
+        // No WAIT: once the fence has signalled the feedback is written or never will be
+        // (RADV busy-polls for it, and gives up only after its own long timeout).
+        // One element = one query: ash passes the slice length as the query count.
+        let mut result = [Feedback::default()];
+        // SAFETY: our query pool, and a result of the layout it was created for.
+        unsafe { self.device.get_query_pool_results(self.query_pool, 0, &mut result, vk::QueryResultFlags::WITH_STATUS_KHR) }?;
+        Ok(result[0])
+    }
+
+    /// Waits for the encode (bounded). Returns where its bitstream starts in the buffer, and its
+    /// length.
+    fn wait(&self) -> std::result::Result<(usize, usize), FinishError> {
+        if let Err(e) = super::vk::wait_bounded(&self.device, &[self.fence], "encode") {
+            let lost = matches!(e, vk::Result::TIMEOUT | vk::Result::ERROR_DEVICE_LOST);
+            return Err(FinishError { lost, ..Self::fail(format!("encode: {e:?}")) });
         }
+        // SAFETY: our fence, which has signalled.
+        unsafe { self.device.reset_fences(&[self.fence]) }.map_err(|e| Self::fail(format!("vkResetFences: {e:?}")))?;
+        let Feedback { offset, size, status } =
+            self.feedback().map_err(|e| Self::fail(format!("vkGetQueryPoolResults (encode feedback): {e:?}")))?;
+        if status <= 0 {
+            return Err(Self::fail(format!("encode failed with query status {status}")));
+        }
+        Ok((offset as usize, size as usize))
+    }
+
+    /// Bytes of the buffer the encoder is done with.
+    ///
+    /// # Safety
+    /// The encoder must not write to them any more, so this is for after [`Self::wait`] (or for
+    /// what [`written`] found, to be compared with what is there after it).
+    unsafe fn bytes(&self, range: std::ops::Range<usize>) -> &[u8] {
+        // SAFETY: inside the mapped buffer, which the encoder cannot write past.
+        unsafe { std::slice::from_raw_parts(self.bitstream.add(range.start), range.len()) }
+    }
+
+    /// Waits for the encode (bounded) and returns its Annex B bitstream.
+    pub fn finish(mut self) -> std::result::Result<Vec<u8>, FinishError> {
+        let (offset, size) = self.wait()?;
+        let mut out = self.headers.take().unwrap_or_default();
+        // SAFETY: the encode is complete.
+        out.extend_from_slice(unsafe { self.bytes(offset..offset + size) });
+        Ok(out)
+    }
+
+    /// Whether the bitstream is complete at `end` bytes, before the fence says so: the driver
+    /// reports the size as soon as it knows it. AMD's goes on reporting the previous encode's
+    /// until then, although the query was reset, so only a new value counts; if two frames in a
+    /// row have the same size, the fence decides.
+    fn complete_at(&self, end: usize) -> bool {
+        self.feedback().is_ok_and(|f| {
+            f.status > 0 && f.offset == 0 && f.size as usize == end && self.feedback_before != Some(f)
+        })
+    }
+
+    /// [`Self::finish`], but hands out the bitstream while the encoder is still writing it (only
+    /// for [`Quirks::written_in_order`]): `part` gets it bit by bit, then `None` once it is
+    /// complete. `expected` is about how long the encode takes.
+    pub fn finish_in_parts(
+        mut self,
+        expected: Duration,
+        mut part: impl FnMut(Option<&[u8]>),
+    ) -> std::result::Result<Vec<u8>, FinishError> {
+        let mut out = self.headers.take().unwrap_or_default();
+        let headers = out.len();
+        let (mut handed_out, mut complete) = (0, false);
+        loop {
+            let elapsed = self.submitted.elapsed();
+            // SAFETY: our fence. An error is reported by the wait below.
+            if elapsed > LOOK_LIMIT || unsafe { self.device.get_fence_status(self.fence) } != Ok(false) {
+                break;
+            }
+            let have = out.len() - headers;
+            // SAFETY: the mapped buffer, zeroed before the encode as far as it was used.
+            let end = unsafe { written(self.bitstream, BITSTREAM_SIZE as usize, have) };
+            complete = self.complete_at(end);
+            let ready = if complete { end } else { end.saturating_sub(UNSETTLED) };
+            if ready > have {
+                // SAFETY: written already, and compared below with what is there at the end.
+                out.extend_from_slice(unsafe { self.bytes(have..ready) });
+            }
+            if complete || out.len() - handed_out >= SMALLEST_PART {
+                part(Some(&out[handed_out..]));
+                handed_out = out.len();
+            }
+            if complete {
+                part(None);
+                break;
+            }
+            if elapsed + LOOK_CLOSELY < expected || elapsed > expected + LOOK_CLOSELY {
+                std::thread::sleep(LOOK_INTERVAL);
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        let (offset, size) = self.wait()?;
+        let have = out.len() - headers;
+        // SAFETY: the encode is complete.
+        if offset != 0 || have > size || (complete && have < size) || out[headers..] != *unsafe { self.bytes(0..have) } {
+            let message = format!("the encoder's output changed after {have} of {size} bytes (at {offset}) had been read");
+            return Err(FinishError { torn: true, ..Self::fail(message) });
+        }
+        if !complete {
+            // SAFETY: as above.
+            out.extend_from_slice(unsafe { self.bytes(have..size) });
+            part(Some(&out[handed_out..]));
+            part(None);
+        }
+        Ok(out)
     }
 }
 
@@ -413,7 +564,7 @@ pub fn max_extent(ctx: &Context) -> Result<vk::Extent2D> {
 
 /// One encode feedback query result: the flags the pool was created with, then the status.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Feedback {
     offset: u32,
     size: u32,
@@ -443,7 +594,9 @@ pub struct Encoder {
     dpb_views: [vk::ImageView; 2],
     bitstream: vk::Buffer,
     bitstream_memory: vk::DeviceMemory,
-    bitstream_ptr: *const u8,
+    bitstream_ptr: *mut u8,
+    /// Bytes at the start of the bitstream buffer that may not be zero.
+    bitstream_used: usize,
     query_pool: vk::QueryPool,
     qp_map: Option<QpMap>,
     pool: vk::CommandPool,
@@ -802,7 +955,7 @@ impl Encoder {
             let bitstream_ptr = check(
                 d.map_memory(bitstream_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()),
                 "vkMapMemory",
-            )? as *const u8;
+            )? as *mut u8;
             let query_pool = check(d.create_query_pool(&qp_info, None), "vkCreateQueryPool")?;
             undo.push(move |c| c.device.destroy_query_pool(query_pool, None));
             (src, src_memory, src_view, dpb, dpb_memory, dpb_views, bitstream, bitstream_memory, bitstream_ptr, query_pool)
@@ -899,6 +1052,7 @@ impl Encoder {
             bitstream,
             bitstream_memory,
             bitstream_ptr,
+            bitstream_used: BITSTREAM_SIZE as usize,
             query_pool,
             qp_map,
             pool,
@@ -938,6 +1092,11 @@ impl Encoder {
     /// [`Encoder::encode`].
     pub fn pipelined(&self) -> bool {
         self.quirks.pipelined
+    }
+
+    /// Whether [`Pending::finish_in_parts`] works here ([`Quirks::written_in_order`]).
+    pub fn written_in_order(&self) -> bool {
+        self.quirks.written_in_order
     }
 
     /// The next frame will be an IDR (e.g. after the client reports loss).
@@ -1217,11 +1376,28 @@ impl Encoder {
         let first = !self.dpb_initialised;
         self.dpb_initialised = true;
 
+        if self.quirks.written_in_order {
+            // So that what is written can be told from what is not. About 10 us a frame.
+            // SAFETY: mapped whole, and idle: the previous encode has been finished.
+            unsafe { self.bitstream_ptr.write_bytes(0, self.bitstream_used) };
+        }
+        let mut pending = Pending {
+            device: d.clone(),
+            fence: self.fence,
+            query_pool: self.query_pool,
+            bitstream: self.bitstream_ptr,
+            feedback_before: None,
+            headers: idr.then(|| self.headers.clone()),
+            idr,
+            submitted: Instant::now(),
+        };
+
         // SAFETY: recording into our own command buffer (idle: we wait for its fence every
         // frame); all structures outlive the recording calls.
         unsafe {
             // Reset from the host, keeping the encode command buffer to video commands only.
             d.reset_query_pool(self.query_pool, 0, 1);
+            pending.feedback_before = pending.feedback().ok();
             check(
                 d.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)),
                 "vkBeginCommandBuffer",
@@ -1261,15 +1437,8 @@ impl Encoder {
             std::mem::swap(&mut self.src_memory, &mut spare.1);
             std::mem::swap(&mut self.src_view, &mut spare.2);
         }
-        Ok(Pending {
-            device: d.clone(),
-            fence: self.fence,
-            query_pool: self.query_pool,
-            bitstream: self.bitstream_ptr,
-            headers: idr.then(|| self.headers.clone()),
-            idr,
-            submitted: std::time::Instant::now(),
-        })
+        pending.submitted = Instant::now();
+        Ok(pending)
     }
 
     /// [`Self::submit`] and [`Pending::finish`]: encodes the picture in `src` and returns the
@@ -1287,8 +1456,11 @@ impl Encoder {
         Ok((out, idr))
     }
 
-    /// A frame of `bytes` came out of the encoder (for rate control).
+    /// A frame of `bytes` came out of the encoder: for rate control, and for what the next
+    /// submit has to clear.
     pub fn finished(&mut self, bytes: usize, idr: bool) {
+        // Some more, in case the encoder writes past the end of the frame.
+        self.bitstream_used = (bytes + (64 << 10)).min(BITSTREAM_SIZE as usize);
         if let Some(rc) = &mut self.soft_rc {
             rc.update(bytes, idr);
         }
@@ -1527,5 +1699,34 @@ mod tests {
             rc.update(4_000_000, false);
         }
         assert_eq!((rc.qp(false), rc.qp(true)), (51, 51));
+    }
+
+    #[test]
+    fn finds_how_far_the_encoder_has_written() {
+        // A NAL unit with as many zeros as one can have, and an ordinary one.
+        let sparse: Vec<u8> = [0, 0, 0, 1, 2, 1].into_iter().chain([0, 0, 3].into_iter().cycle().take(600)).collect();
+        let noise: Vec<u8> = [0, 0, 0, 1, 2, 1].into_iter().chain((0..5000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 | 1)).collect();
+        for nal in [sparse, noise] {
+            let mut memory = vec![0u64; nal.len().div_ceil(8) + 1];
+            let len = memory.len() * 8;
+            let mem = memory.as_mut_ptr().cast::<u8>();
+            let mut last = 0;
+            for n in 0..=nal.len() {
+                // SAFETY: inside `memory`; `last` is where the search got before.
+                let end = unsafe {
+                    mem.copy_from(nal.as_ptr(), n);
+                    written(mem, len, last)
+                };
+                assert!(end <= n, "{end} of {n} written");
+                // Zeros at the end cannot be told from memory not written yet.
+                assert!(n <= 5 || end + 2 >= n, "{end} of {n} written");
+                assert!(end >= last);
+                last = end;
+            }
+            assert_eq!(last, nal.len(), "the whole NAL unit");
+        }
+        // Full to the last byte.
+        let memory = [u64::MAX; 4];
+        assert_eq!(unsafe { written(memory.as_ptr().cast(), 32, 0) }, 32);
     }
 }

@@ -16,7 +16,8 @@
 //! ([`d3d`]); the rest is the same.
 //!
 //! Each frame goes to the headset as [`openlink_protocol::video`] datagrams, with the HMD pose
-//! SteamVR rendered it with. New headsets and reported losses get an IDR.
+//! SteamVR rendered it with. New headsets and reported losses get an IDR. Over a USB cable, and
+//! where the encoder allows it, a frame is sent while it is still being encoded ([`Outgoing`]).
 //!
 //! With SteamVR's motion smoothing on, frames the game missed are synthesized from its last two
 //! on the way ([`motion`]).
@@ -120,40 +121,125 @@ const USB_PACING_BPS: f64 = 450e6;
 /// next one at any setting.
 const MIN_PACING_RATIO: f64 = 2.5;
 
-/// The rate to send a frame at to `addr`. Both kinds of USB link are relayed from loopback.
+/// Whether the headset at `addr` is on a USB cable: both kinds of link are relayed from loopback.
+fn is_usb(addr: std::net::SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+/// The rate to send a frame at to `addr`.
 fn pacing_bps(addr: std::net::SocketAddr, stream_bps: u64) -> f64 {
-    if addr.ip().is_loopback() {
+    if is_usb(addr) {
         (MIN_PACING_RATIO * stream_bps as f64).clamp(USB_PACING_BPS, PACING_BPS)
     } else {
         PACING_BPS
     }
 }
 
+/// Spaces datagrams out to a rate.
+struct Pace {
+    bps: f64,
+    since: Instant,
+    /// Bytes sent since then.
+    sent: usize,
+}
+
+impl Pace {
+    fn new(bps: f64) -> Self {
+        Self { bps, since: Instant::now(), sent: 0 }
+    }
+
+    fn due(&self) -> Duration {
+        Duration::from_secs_f64(self.sent as f64 * 8.0 / self.bps)
+    }
+
+    /// Waits until the next datagram, of `bytes`, may go.
+    fn wait(&mut self, bytes: usize) {
+        let due = self.due();
+        while self.since.elapsed() < due {
+            std::hint::spin_loop();
+        }
+        self.sent += bytes;
+    }
+
+    /// There was nothing to send for a while: that time is not made up for by sending faster.
+    fn resume(&mut self) {
+        if self.since.elapsed() > self.due() {
+            *self = Self::new(self.bps);
+        }
+    }
+}
+
+/// A frame for the sender thread. It is either complete, or on its way out of the encoder, which
+/// takes about 9 ms on an RX 6800: over a USB cable, sending a Quest 3 frame takes another 4 ms
+/// at [`USB_PACING_BPS`] if it only starts then, and next to nothing if it goes out meanwhile.
+struct Outgoing {
+    info: video::FrameInfo,
+    /// The bitstream's length, if it is complete.
+    len: Option<usize>,
+    pieces: std::sync::mpsc::Receiver<Piece>,
+}
+
+enum Piece {
+    /// The next part of the bitstream.
+    Bytes(Vec<u8>),
+    /// That was all; complete since then (`time::monotonic_ns`). The channel closing without
+    /// this means that the encode failed.
+    End(i64),
+}
+
+impl Outgoing {
+    fn complete(info: video::FrameInfo, bitstream: Vec<u8>) -> Self {
+        let (tx, pieces) = std::sync::mpsc::channel();
+        let len = Some(bitstream.len());
+        let _ = tx.send(Piece::Bytes(bitstream));
+        let _ = tx.send(Piece::End(proto::time::monotonic_ns()));
+        Self { info, len, pieces }
+    }
+}
+
 /// Sends frames to the headset from its own thread, paced: Wi-Fi access points drop from a
 /// few hundred back-to-back datagrams once their queue fills. Ends when the sender is dropped.
-fn spawn_sender(sink: Option<Arc<HeadsetLink>>) -> std::sync::mpsc::SyncSender<(video::FrameInfo, Vec<u8>)> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(video::FrameInfo, Vec<u8>)>(1);
+fn spawn_sender(sink: Option<Arc<HeadsetLink>>) -> std::sync::mpsc::SyncSender<Outgoing> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Outgoing>(1);
     std::thread::Builder::new()
         .name("video-send".into())
         .spawn(move || {
             let mut packetizer = video::Packetizer::default();
-            for (info, bitstream) in rx {
+            for Outgoing { info, len, pieces } in rx {
                 let Some((sink, addr)) = sink.as_deref().and_then(|s| Some((s, s.headset()?))) else { continue };
-                sink.note_sent(info.present_ns, proto::time::monotonic_ns());
-                let start = Instant::now();
-                let mut sent = 0usize;
+                if len.is_some() {
+                    sink.note_sent(info.present_ns, proto::time::monotonic_ns());
+                }
                 let fec = if info.idr { sink.idr_fec_percent() } else { sink.fec_percent() };
-                let pacing = pacing_bps(addr, sink.video_bitrate_bps());
-                let number = packetizer.packetize(&info, &bitstream, fec, |d| {
-                    let due = Duration::from_secs_f64(sent as f64 * 8.0 / pacing);
-                    while start.elapsed() < due {
-                        std::hint::spin_loop();
+                let mut pace = Pace::new(pacing_bps(addr, sink.video_bitrate_bps()));
+                let number = packetizer.begin(&info, fec, len);
+                loop {
+                    let piece = pieces.try_recv().or_else(|_| {
+                        let piece = pieces.recv();
+                        pace.resume();
+                        piece
+                    });
+                    let send = |d: &[u8]| {
+                        pace.wait(d.len());
+                        let _ = sink.send(d, addr);
+                    };
+                    match piece {
+                        Ok(Piece::Bytes(bytes)) => packetizer.write(&bytes, send),
+                        Ok(Piece::End(at_ns)) => {
+                            // What the network adds to a frame sent while it was encoded is
+                            // whatever is left to do from here on.
+                            if len.is_none() {
+                                sink.note_sent(info.present_ns, at_ns);
+                            }
+                            packetizer.finish(send);
+                            if info.idr {
+                                sink.note_idr_sent(number);
+                            }
+                            break;
+                        }
+                        // The rest never comes; the headset sees that with the next frame.
+                        Err(_) => break,
                     }
-                    let _ = sink.send(d, addr);
-                    sent += d.len();
-                });
-                if info.idr {
-                    sink.note_idr_sent(number);
                 }
             }
         })
@@ -312,6 +398,8 @@ struct FinishJob {
     pending: encode::Pending,
     /// `None` when no headset is connected (nothing to send).
     info: Option<video::FrameInfo>,
+    /// Send it while it is being encoded.
+    early: bool,
     /// Return the bitstream (for `--dump-video`).
     keep: bool,
 }
@@ -325,7 +413,7 @@ struct FinishDone {
 }
 
 /// [`encode::Encoder::pipelined`]: a thread that waits for each encode and sends it to the headset the
-/// moment it is done, while the video thread converts the next frame.
+/// moment it is done (or before: [`Outgoing`]), while the video thread converts the next frame.
 struct Finisher {
     jobs: Option<std::sync::mpsc::SyncSender<FinishJob>>,
     done: std::sync::mpsc::Receiver<FinishDone>,
@@ -335,24 +423,38 @@ struct Finisher {
 }
 
 impl Finisher {
-    fn new(sender: std::sync::mpsc::SyncSender<(video::FrameInfo, Vec<u8>)>) -> Self {
+    fn new(sender: std::sync::mpsc::SyncSender<Outgoing>) -> Self {
         let (jobs, rx) = std::sync::mpsc::sync_channel::<FinishJob>(1);
         let (done_tx, done) = std::sync::mpsc::sync_channel::<FinishDone>(1);
         let thread = std::thread::Builder::new()
             .name("video-finish".into())
             .spawn(move || {
-                for job in rx {
-                    let (idr, submitted) = (job.pending.idr, job.pending.submitted);
-                    let result = job.pending.finish();
-                    let encode = submitted.elapsed();
+                // How long the last encode took.
+                let mut encode = Duration::ZERO;
+                for FinishJob { pending, info, early, keep } in rx {
+                    let (idr, submitted) = (pending.idr, pending.submitted);
+                    let info = info.map(|i| video::FrameInfo { idr, ..i });
+                    // A failure: the sender is still busy with the previous frame.
                     let mut send_error = false;
+                    let result = match info {
+                        Some(info) if early => {
+                            let (tx, pieces) = std::sync::mpsc::channel();
+                            send_error = sender.try_send(Outgoing { info, len: None, pieces }).is_err();
+                            pending.finish_in_parts(encode, |part| {
+                                let _ = tx.send(match part {
+                                    Some(bytes) => Piece::Bytes(bytes.to_vec()),
+                                    None => Piece::End(proto::time::monotonic_ns()),
+                                });
+                            })
+                        }
+                        _ => pending.finish(),
+                    };
+                    encode = submitted.elapsed();
                     let result = result.map(|bitstream| {
                         let bytes = bitstream.len();
-                        let kept = job.keep.then(|| bitstream.clone());
-                        if let Some(mut info) = job.info {
-                            info.idr = idr;
-                            // A failure: the sender is still busy with the previous frame.
-                            send_error = sender.try_send((info, bitstream)).is_err();
+                        let kept = keep.then(|| bitstream.clone());
+                        if let Some(info) = info.filter(|_| !early) {
+                            send_error = sender.try_send(Outgoing::complete(info, bitstream)).is_err();
                         }
                         (bytes, kept)
                     });
@@ -771,7 +873,10 @@ struct Connection<'a> {
     dump_poses: Option<std::fs::File>,
     stats_frames_total: u64,
     /// Frames for the sender thread, which paces them onto the network.
-    sender: std::sync::mpsc::SyncSender<(video::FrameInfo, Vec<u8>)>,
+    sender: std::sync::mpsc::SyncSender<Outgoing>,
+    /// A frame sent while it was being encoded turned out different at the end: they are only
+    /// sent complete from then on.
+    torn: bool,
     /// Logged every 5 s.
     stats: Stats,
     /// For the statistics window, every second.
@@ -816,6 +921,7 @@ impl<'a> Connection<'a> {
             pipeline: None,
             dump,
             sender: spawn_sender(shared.sink.clone()),
+            torn: false,
             stats: Stats::default(),
             window_stats: Stats::default(),
             bitrate_bps: 0,
@@ -1060,6 +1166,7 @@ impl<'a> Connection<'a> {
                         if e.lost {
                             ctx.mark_lost();
                         }
+                        self.torn |= e.torn;
                         return Err(e.message.clone());
                     }
                 }
@@ -1068,7 +1175,11 @@ impl<'a> Connection<'a> {
             // The next convert signals the other semaphore: this encode may not have consumed
             // this one yet.
             std::mem::swap(&mut p.converted, &mut p.converted_spare);
-            let job = FinishJob { info: info(pending.idr), pending, keep: self.dump.is_some() };
+            // Only over a USB cable, which carries nothing else: on Wi-Fi a frame in many small
+            // parts would take more of the air than in one go.
+            let usb = sink.and_then(HeadsetLink::headset).is_some_and(is_usb);
+            let early = usb && p.encoder.written_in_order() && !self.torn;
+            let job = FinishJob { info: info(pending.idr), pending, early, keep: self.dump.is_some() };
             p.finisher.as_mut().expect("created above").start(job, meta);
             if let Some((meta, done)) = previous {
                 let Ok((bytes, kept)) = done.result else { unreachable!("returned above") };
@@ -1088,7 +1199,7 @@ impl<'a> Connection<'a> {
         let mut send_error = false;
         if let Some(info) = info {
             // A failure: the sender is still busy with the previous frame.
-            send_error = self.sender.try_send((info, bitstream)).is_err();
+            send_error = self.sender.try_send(Outgoing::complete(info, bitstream)).is_err();
         }
         self.count_frame(&meta, bytes, idr, t2 - t1, send_error);
         Ok(())
@@ -1192,7 +1303,8 @@ fn selftest_gpu() -> Result<u64> {
 /// `openlink --encode-selftest WxH FRAMES [OUT [SOURCE.yuv [QP_RIGHT [MBPS]]]]`: drives the encoder alone (no
 /// SteamVR) to debug Vulkan Video without the rest of the pipeline. The source is a scrolling
 /// test pattern, identical in the left and right halves (so per-half quality can be compared);
-/// SOURCE.yuv receives it as raw NV12 for `ffmpeg -lavfi psnr`.
+/// SOURCE.yuv receives it as raw NV12 for `ffmpeg -lavfi psnr`. Where the encoder allows it, the
+/// bitstream is taken in parts while it is being written, as when streaming over a USB cable.
 pub fn selftest(args: &[String]) -> Result<()> {
     let size = args.first().ok_or("usage: --encode-selftest WxH FRAMES [OUT]")?;
     let (w, h) = size.split_once('x').ok_or("size must be WxH")?;
@@ -1252,6 +1364,10 @@ pub fn selftest(args: &[String]) -> Result<()> {
     let mut bytes = 0usize;
     // GPU encode time alone (the pattern is drawn on the CPU, which dominates the total).
     let mut encode_time = Duration::ZERO;
+    // In parts: how much of the bitstream was out before its last part, and how long before the
+    // encoder's fence it was complete.
+    let (mut early_bytes, mut early_time) = (0, Duration::ZERO);
+    let mut last_encode = Duration::ZERO;
     let result = (|| -> Result<()> {
         for i in 0..frames {
             // As after a lost frame, so the output shows how large a replacement IDR is.
@@ -1291,7 +1407,30 @@ pub fn selftest(args: &[String]) -> Result<()> {
             }
             ctx.wait_fence(fence, "selftest prep")?;
             let te = Instant::now();
-            let (bs, _) = enc.encode(&ctx, sem).map_err(|e| format!("frame {i}: {e}"))?;
+            let bs = if enc.written_in_order() {
+                let pending = enc.submit(&ctx, sem)?;
+                let idr = pending.idr;
+                let (mut parts, mut before_last, mut complete) = (Vec::new(), 0, te);
+                let bs = pending
+                    .finish_in_parts(last_encode, |part| match part {
+                        Some(part) => {
+                            before_last = parts.len();
+                            parts.extend_from_slice(part);
+                        }
+                        None => complete = Instant::now(),
+                    })
+                    .map_err(|e| format!("frame {i}: {}", e.message))?;
+                last_encode = te.elapsed();
+                if parts != bs {
+                    return Err(format!("frame {i}: its parts are not the whole"));
+                }
+                early_bytes += before_last;
+                early_time += complete.elapsed();
+                enc.finished(bs.len(), idr);
+                bs
+            } else {
+                enc.encode(&ctx, sem).map_err(|e| format!("frame {i}: {e}"))?.0
+            };
             encode_time += te.elapsed();
             bytes += bs.len();
             if let Some(f) = &mut out {
@@ -1310,6 +1449,13 @@ pub fn selftest(args: &[String]) -> Result<()> {
         bytes as f64 / 1e6,
         encode_time.as_secs_f64() * 1e3 / frames.max(1) as f64
     );
+    if early_bytes > 0 {
+        log::info!(
+            "selftest: read while it was written: {:.0}% before the last part, complete {:.2} ms before the fence",
+            early_bytes as f64 * 100.0 / bytes as f64,
+            early_time.as_secs_f64() * 1e3 / frames.max(1) as f64
+        );
+    }
     if ctx.is_lost() {
         std::mem::forget(enc);
         return result;

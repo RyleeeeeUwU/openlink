@@ -319,8 +319,8 @@ fn latency(ui: &mut egui::Ui, v: &View) {
     };
     let stages = [
         ("Game", game.unwrap_or(0.0), "From the game asking SteamVR for poses to its frame being ready (SteamVR's frame timing). Not part of present-to-photon, which starts when SteamVR presents the finished frame."),
-        ("PC", l.pc_ms, "From SteamVR presenting the frame to it starting to go out: copying it into the encoder's format, encoding it, and waiting for the previous frame to finish sending."),
-        ("Network", l.network_ms, "From the frame starting to go out to its last datagram arriving on the headset: pacing it onto the network, Wi-Fi or USB, and the headset's network stack."),
+        ("PC", l.pc_ms, "From SteamVR presenting the frame to it being encoded and going out: copying it into the encoder's format, encoding it, and waiting for the previous frame to finish sending."),
+        ("Network", l.network_ms, "From then to the frame's last datagram arriving on the headset: pacing it onto the network, Wi-Fi or USB, and the headset's network stack. Over USB, with an AMD GPU on Windows, most of the frame goes out while it is still being encoded."),
         ("Decoder queue", l.decoder_wait_ms, "Complete on the headset, waiting for the decoder to take it."),
         ("Decode", l.decode_ms, "The headset's hardware decoder."),
         ("Display", l.display_ms, "Decoded to photons: waiting for the headset's next display refresh and showing the picture."),

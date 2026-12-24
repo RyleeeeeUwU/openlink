@@ -7,14 +7,19 @@
 //! ```
 //!
 //! The frame's data is `[info_len: u16][postcard FrameInfo][Annex B bitstream]`, `data_len`
-//! bytes, cut into data shards of [`PAYLOAD_LEN`] (the last one shorter). The shards are
-//! grouped into blocks of `block` data shards (the last block may have fewer), and each block
-//! of `d` gets [`parity_shards`]`(d, fec_percent)` Reed-Solomon parity shards ([`crate::fec`]).
-//! `index` numbers the datagrams block by block, each block's data then its parity, but they go
-//! out interleaved ([`send_order`]): all blocks' data first, then all parity, so a burst of
-//! lost datagrams is shared between the blocks instead of using up one block's parity. The
-//! receiver takes a frame's datagrams in any order. Any `d` of a block's datagrams rebuild it, so the headset only loses a
+//! bytes, cut into data shards of [`PAYLOAD_LEN`] (the last one shorter), which `index` numbers.
+//! They are dealt out in turn to as many blocks as it takes for none to get more than `block`, so
+//! a burst of lost datagrams is shared between the blocks instead of using up one block's parity.
+//! Each block of `d` gets [`parity_shards`]`(d, fec_percent)` Reed-Solomon parity shards
+//! ([`crate::fec`]), which go out after all the data, again one block after the other: the `k`th
+//! of block `b` has the index [`PARITY`]` | (k * blocks + b)`. The receiver takes a frame's
+//! datagrams in any order. Any `d` of a block's datagrams rebuild it, so the headset only loses a
 //! frame when a block loses more than its parity. All integers little-endian.
+//!
+//! A frame can go out while the encoder is still writing it ([`Packetizer::begin`]). Until its
+//! length is known its datagrams say 0 for `data_len`. The last data shard is held back until
+//! then, so that it and all the parity do say it, and the receiver sorts the shards into blocks
+//! once one of those arrives.
 //!
 //! Frames are numbered consecutively, so a gap tells the headset a frame was lost. It then
 //! drops frames until the next IDR and sends [`crate::HeadsetMessage::VideoLoss`] for every
@@ -28,11 +33,13 @@ pub const VIDEO_MAGIC: [u8; 4] = *b"OLVD";
 const HEADER_LEN: usize = 18;
 /// Bytes of frame data per datagram.
 pub const PAYLOAD_LEN: usize = MAX_DATAGRAM - HEADER_LEN;
-/// Data shards per block. Small enough that rebuilding a block is cheap on the headset, large
-/// enough that a burst of a few lost datagrams costs a small share of parity.
+/// Data shards per block, at most. Small enough that rebuilding a block is cheap on the headset,
+/// large enough that a burst of a few lost datagrams costs a small share of parity.
 pub const BLOCK_SHARDS: usize = 48;
 /// Most parity the sender adds, in percent of the data.
 pub const MAX_FEC_PERCENT: u8 = 100;
+/// Set in the index of a parity shard; the other 15 bits number the data or the parity shards.
+const PARITY: usize = 0x8000;
 
 /// Parity shards for a block of `data` shards at `percent` parity (at least one when on).
 pub fn parity_shards(data: usize, percent: u8) -> usize {
@@ -43,49 +50,20 @@ pub fn parity_shards(data: usize, percent: u8) -> usize {
     }
 }
 
-/// A frame's blocks: index of its first datagram, of its first data shard, its data and
-/// parity shard counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Block {
-    first: usize,
-    first_data: usize,
-    data: usize,
-    parity: usize,
-}
-
-fn blocks(data_len: usize, percent: u8, block: usize) -> Vec<Block> {
+/// The data and parity shard counts of a frame's blocks. Data shard `i` is in block
+/// `i % blocks`, so their sizes differ by one at most.
+fn blocks(data_len: usize, percent: u8, block: usize) -> Vec<(usize, usize)> {
     let shards = data_len.div_ceil(PAYLOAD_LEN);
-    let block = block.max(1);
-    let mut out = Vec::with_capacity(shards.div_ceil(block));
-    let (mut first, mut first_data) = (0, 0);
-    while first_data < shards {
-        let data = block.min(shards - first_data);
-        let parity = parity_shards(data, percent);
-        out.push(Block { first, first_data, data, parity });
-        first += data + parity;
-        first_data += data;
-    }
-    out
+    let count = shards.div_ceil(block.max(1));
+    (0..count)
+        .map(|b| {
+            let data = (shards - b).div_ceil(count);
+            (data, parity_shards(data, percent))
+        })
+        .collect()
 }
 
-/// The order a frame's datagrams go out in, as (block, shard within it): the data of all blocks,
-/// then their parity, each block's shards spread evenly over its part (a short last block's
-/// too, which has the least parity to lose).
-fn send_order(layout: &[Block]) -> Vec<(usize, usize)> {
-    let mut order = Vec::new();
-    for parity in [false, true] {
-        let from = order.len();
-        for (i, b) in layout.iter().enumerate() {
-            let (first, count) = if parity { (b.data, b.parity) } else { (0, b.data) };
-            // Where in the part shard k belongs, as a fraction in 1/2^20.
-            order.extend((0..count).map(|k| (((2 * k + 1) << 20) / (2 * count), i, first + k)));
-        }
-        order[from..].sort_unstable();
-    }
-    order.into_iter().map(|(_, block, shard)| (block, shard)).collect()
-}
-
-/// Per-frame metadata, carried in chunk 0.
+/// Per-frame metadata, at the start of the frame's data.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FrameInfo {
     /// Independently decodable (IDR, with parameter sets).
@@ -105,68 +83,111 @@ pub fn is_video(datagram: &[u8]) -> bool {
     datagram.len() >= HEADER_LEN && datagram[..4] == VIDEO_MAGIC
 }
 
-/// Splits frames into datagrams.
+/// What a frame's datagrams have in common.
+#[derive(Debug, Clone, Copy, Default)]
+struct Header {
+    frame: u32,
+    /// 0 while it is not known.
+    data_len: u32,
+    fec_percent: u8,
+}
+
+impl Header {
+    /// Builds a datagram in `out`.
+    fn datagram<'a>(&self, out: &'a mut Vec<u8>, index: usize, payload: &[u8]) -> &'a [u8] {
+        out.clear();
+        out.extend_from_slice(&VIDEO_MAGIC);
+        out.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.frame.to_le_bytes());
+        out.extend_from_slice(&(index as u16).to_le_bytes());
+        out.extend_from_slice(&self.data_len.to_le_bytes());
+        out.push(self.fec_percent);
+        out.push(BLOCK_SHARDS as u8);
+        out.extend_from_slice(payload);
+        out
+    }
+}
+
+/// Splits frames into datagrams: whole frames with [`Self::packetize`], or, as their bitstream
+/// becomes available, with [`Self::begin`], [`Self::write`] and [`Self::finish`].
 #[derive(Default)]
 pub struct Packetizer {
     next_frame: u32,
-    /// Every block's parity shards, one block after the other (kept for their allocations).
-    parity: Vec<Vec<u8>>,
+    header: Header,
+    /// The current frame's data so far.
+    data: Vec<u8>,
+    /// Data shards of it already sent.
+    sent: usize,
+    /// Each block's parity shards (kept for their allocations, like `datagram`).
+    parity: Vec<Vec<Vec<u8>>>,
+    datagram: Vec<u8>,
 }
 
 impl Packetizer {
     /// Calls `send` with each datagram of the frame, in sending order, with `fec_percent` parity
     /// (0: none). Returns the frame number.
     pub fn packetize(&mut self, info: &FrameInfo, bitstream: &[u8], fec_percent: u8, mut send: impl FnMut(&[u8])) -> u32 {
-        let frame = self.next_frame;
-        self.next_frame = self.next_frame.wrapping_add(1);
-        let fec_percent = fec_percent.min(MAX_FEC_PERCENT);
-
-        let info = postcard::to_allocvec(info).expect("postcard serialisation into Vec");
-        let mut data = Vec::with_capacity(2 + info.len() + bitstream.len());
-        data.extend_from_slice(&(info.len() as u16).to_le_bytes());
-        data.extend_from_slice(&info);
-        data.extend_from_slice(bitstream);
-
-        let layout = blocks(data.len(), fec_percent, BLOCK_SHARDS);
-        let datagrams = layout.last().map_or(0, |b| b.first + b.data + b.parity);
-        assert!(datagrams <= u16::MAX as usize + 1, "frame of {} bytes is too large", bitstream.len());
-        let shards: Vec<&[u8]> = data.chunks(PAYLOAD_LEN).collect();
-        let mut dgram = Vec::with_capacity(MAX_DATAGRAM);
-        let mut emit = |index: usize, payload: &[u8]| {
-            dgram.clear();
-            dgram.extend_from_slice(&VIDEO_MAGIC);
-            dgram.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
-            dgram.extend_from_slice(&frame.to_le_bytes());
-            dgram.extend_from_slice(&(index as u16).to_le_bytes());
-            dgram.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            dgram.push(fec_percent);
-            dgram.push(BLOCK_SHARDS as u8);
-            dgram.extend_from_slice(payload);
-            send(&dgram);
-        };
-        // Where each block's parity starts in `self.parity`. Worked out when its first parity
-        // datagram is due, so the data does not wait for it.
-        let parity_at: Vec<usize> = layout
-            .iter()
-            .scan(0, |next, b| Some(std::mem::replace(next, *next + b.parity)))
-            .collect();
-        let parity_len = layout.iter().map(|b| b.parity).sum();
-        if self.parity.len() < parity_len {
-            self.parity.resize(parity_len, Vec::new());
-        }
-        for (i, shard) in send_order(&layout) {
-            let b = &layout[i];
-            let Some(k) = shard.checked_sub(b.data) else {
-                emit(b.first + shard, shards[b.first_data + shard]);
-                continue;
-            };
-            let parity = &mut self.parity[parity_at[i]..parity_at[i] + b.parity];
-            if k == 0 {
-                fec::encode(&shards[b.first_data..b.first_data + b.data], PAYLOAD_LEN, parity);
-            }
-            emit(b.first + shard, &parity[k]);
-        }
+        let frame = self.begin(info, fec_percent, Some(bitstream.len()));
+        self.write(bitstream, &mut send);
+        self.finish(send);
         frame
+    }
+
+    /// Starts a frame, dropping one that was not finished (the headset then counts it as lost).
+    /// `len` is the length of its bitstream, if that is known already. Returns the frame number.
+    pub fn begin(&mut self, info: &FrameInfo, fec_percent: u8, len: Option<usize>) -> u32 {
+        let info = postcard::to_allocvec(info).expect("postcard serialisation into Vec");
+        self.data.clear();
+        self.data.extend_from_slice(&(info.len() as u16).to_le_bytes());
+        self.data.extend_from_slice(&info);
+        self.sent = 0;
+        self.header = Header {
+            frame: self.next_frame,
+            data_len: len.map_or(0, |len| (self.data.len() + len) as u32),
+            fec_percent: fec_percent.min(MAX_FEC_PERCENT),
+        };
+        self.next_frame = self.next_frame.wrapping_add(1);
+        self.header.frame
+    }
+
+    /// Adds the next part of the frame's bitstream and calls `send` with the datagrams it
+    /// fills, except the last: it may be the frame's last, which has to say the length.
+    pub fn write(&mut self, bitstream: &[u8], mut send: impl FnMut(&[u8])) {
+        self.data.extend_from_slice(bitstream);
+        while (self.sent + 1) * PAYLOAD_LEN < self.data.len() {
+            let shard = &self.data[self.sent * PAYLOAD_LEN..(self.sent + 1) * PAYLOAD_LEN];
+            send(self.header.datagram(&mut self.datagram, self.sent, shard));
+            self.sent += 1;
+        }
+    }
+
+    /// The bitstream is complete: calls `send` with the rest of its datagrams and the parity.
+    pub fn finish(&mut self, mut send: impl FnMut(&[u8])) {
+        self.header.data_len = self.data.len() as u32;
+        let shards: Vec<&[u8]> = self.data.chunks(PAYLOAD_LEN).collect();
+        let layout = blocks(self.data.len(), self.header.fec_percent, BLOCK_SHARDS);
+        let most_parity = layout.iter().map(|b| b.1).max().unwrap_or(0);
+        assert!(shards.len().max(most_parity * layout.len()) <= PARITY, "frame of {} bytes is too large", self.data.len());
+        for (i, shard) in shards.iter().enumerate().skip(self.sent) {
+            send(self.header.datagram(&mut self.datagram, i, shard));
+        }
+        self.sent = shards.len();
+
+        if self.parity.len() < layout.len() {
+            self.parity.resize(layout.len(), Vec::new());
+        }
+        for k in 0..most_parity {
+            for (b, &(_, parity)) in layout.iter().enumerate().filter(|(_, l)| k < l.1) {
+                // Worked out when a block's first parity datagram is due, so nothing waits for
+                // more of it than it needs.
+                if k == 0 {
+                    let data: Vec<&[u8]> = shards.iter().skip(b).step_by(layout.len()).copied().collect();
+                    self.parity[b].resize(parity, Vec::new());
+                    fec::encode(&data, PAYLOAD_LEN, &mut self.parity[b]);
+                }
+                send(self.header.datagram(&mut self.datagram, PARITY | (k * layout.len() + b), &self.parity[b][k]));
+            }
+        }
     }
 }
 
@@ -225,39 +246,111 @@ pub struct ReassemblyStats {
 
 struct Partial {
     number: u32,
-    data_len: usize,
     fec_percent: u8,
     block: usize,
+    /// 0 until a datagram says it.
+    data_len: usize,
+    /// The data shards: all of them once the length is known, until then as far as any have
+    /// arrived.
+    data: Vec<Option<Vec<u8>>>,
+    /// How many of them arrived (the rest are rebuilt or missing).
+    received: usize,
+    /// Empty until the length is known.
     blocks: Vec<BlockState>,
     /// Blocks with all their data (received or rebuilt).
     done: usize,
 }
 
 struct BlockState {
-    layout: Block,
-    shards: Vec<Option<Vec<u8>>>,
+    /// Data shards it has.
+    data: usize,
+    parity: Vec<Option<Vec<u8>>>,
+    /// Shards received, of either kind.
     received: usize,
-    /// Data shards received (the rest are rebuilt or missing).
-    data_received: usize,
     done: bool,
 }
 
 impl Partial {
-    fn new(number: u32, data_len: usize, fec_percent: u8, block: usize) -> Self {
-        let blocks = blocks(data_len, fec_percent, block)
-            .into_iter()
-            .map(|b| BlockState { layout: b, shards: vec![None; b.data + b.parity], received: 0, data_received: 0, done: false })
-            .collect();
-        Self { number, data_len, fec_percent, block, blocks, done: 0 }
+    fn new(number: u32, fec_percent: u8, block: usize) -> Self {
+        Self { number, fec_percent, block, data_len: 0, data: Vec::new(), received: 0, blocks: Vec::new(), done: 0 }
     }
 
-    fn data_shards(&self) -> u64 {
-        self.blocks.iter().map(|b| b.layout.data as u64).sum()
+    /// Data shards the frame has. While its length is not known, one more than the last that
+    /// arrived, because the frame's last one says the length.
+    fn data_shards(&self) -> usize {
+        self.data.len() + (self.data_len == 0) as usize
     }
 
     /// Data shards short of what the unfinished blocks need.
-    fn shortfall(&self) -> u64 {
-        self.blocks.iter().filter(|b| !b.done).map(|b| b.layout.data.saturating_sub(b.received) as u64).sum()
+    fn shortfall(&self) -> usize {
+        if self.data_len == 0 {
+            return self.data_shards() - self.received;
+        }
+        self.blocks.iter().filter(|b| !b.done).map(|b| b.data.saturating_sub(b.received)).sum()
+    }
+
+    /// The length is known: sorts the shards that arrived before it into blocks. False if a
+    /// frame of this length does not have all of them.
+    fn set_len(&mut self, data_len: usize) -> bool {
+        let shards = data_len.div_ceil(PAYLOAD_LEN);
+        if self.data.len() > shards {
+            return false;
+        }
+        self.data_len = data_len;
+        self.data.resize(shards, None);
+        let layout = blocks(data_len, self.fec_percent, self.block);
+        let count = layout.len();
+        for (b, (data, parity)) in layout.into_iter().enumerate() {
+            let received = self.data.iter().skip(b).step_by(count).flatten().count();
+            self.done += (received == data) as usize;
+            self.blocks.push(BlockState { data, parity: vec![None; parity], received, done: received == data });
+        }
+        true
+    }
+
+    /// Takes a datagram's shard, unless it contradicts what arrived before. Whether that
+    /// completes the frame.
+    fn add(&mut self, index: usize, data_len: usize, payload: &[u8]) -> bool {
+        if data_len > 0 && data_len != self.data_len && (self.data_len > 0 || !self.set_len(data_len)) {
+            return false;
+        }
+        let i = index & !PARITY;
+        if self.data_len == 0 {
+            // Not the frame's last one, so a full one.
+            if payload.len() == PAYLOAD_LEN {
+                self.data.resize(self.data.len().max(i + 1), None);
+                self.received += self.data[i].is_none() as usize;
+                self.data[i] = Some(payload.to_vec());
+            }
+            return false;
+        }
+        let count = self.blocks.len();
+        let block = &mut self.blocks[i % count];
+        let (place, len) = if index & PARITY != 0 {
+            (block.parity.get_mut(i / count), PAYLOAD_LEN)
+        } else {
+            (self.data.get_mut(i), self.data_len.saturating_sub(i * PAYLOAD_LEN).min(PAYLOAD_LEN))
+        };
+        match place {
+            Some(place) if place.is_none() && payload.len() == len && !block.done => *place = Some(payload.to_vec()),
+            _ => return false,
+        }
+        self.received += (index & PARITY == 0) as usize;
+        block.received += 1;
+        if block.received < block.data {
+            return false;
+        }
+        // Enough for this block: rebuild what it lost.
+        let places = (i % count..self.data.len()).step_by(count);
+        let mut shards: Vec<_> = places.clone().map(|i| self.data[i].take()).collect();
+        shards.append(&mut block.parity);
+        let complete = fec::reconstruct(&mut shards, block.data, PAYLOAD_LEN);
+        for (i, shard) in places.zip(shards) {
+            self.data[i] = shard;
+        }
+        block.done = complete;
+        self.done += complete as usize;
+        self.done == count
     }
 }
 
@@ -288,7 +381,12 @@ impl Reassembler {
         let index = u16::from_le_bytes([datagram[10], datagram[11]]) as usize;
         let data_len = u32::from_le_bytes(datagram[12..16].try_into().unwrap()) as usize;
         let (fec_percent, block) = (datagram[16], datagram[17] as usize);
-        if data_len == 0 || block == 0 || fec_percent > MAX_FEC_PERCENT {
+        if block == 0
+            || fec_percent > MAX_FEC_PERCENT
+            || block + parity_shards(block, fec_percent) > fec::MAX_SHARDS
+            || data_len.div_ceil(PAYLOAD_LEN) > PARITY
+            || (index & PARITY != 0 && data_len == 0)
+        {
             return Err(Event::Pending);
         }
         // A frame number far behind the last one means the sender restarted its count (new
@@ -314,10 +412,10 @@ impl Reassembler {
                     (None, None) => 0,
                 };
                 if let Some(p) = &self.current {
-                    self.stats.shards += p.data_shards();
-                    self.stats.shards_lost += p.shortfall();
+                    self.stats.shards += p.data_shards() as u64;
+                    self.stats.shards_lost += p.shortfall() as u64;
                 }
-                self.current = Some(Partial::new(number, data_len, fec_percent, block));
+                self.current = Some(Partial::new(number, fec_percent, block));
             }
         }
         let report = missed > 0;
@@ -325,60 +423,32 @@ impl Reassembler {
             self.stats.lost_frames += missed;
             self.need_idr = true;
         }
-        let r = self.add(index, data_len, fec_percent, block, datagram);
+        let r = self.add(index, data_len, fec_percent, block, &datagram[HEADER_LEN..]);
         if report && r.is_err() {
             return Err(Event::Loss { frame: number });
         }
         r
     }
 
-    fn add(&mut self, index: usize, data_len: usize, fec_percent: u8, block: usize, datagram: &[u8]) -> Result<Frame, Event> {
+    fn add(&mut self, index: usize, data_len: usize, fec_percent: u8, block: usize, payload: &[u8]) -> Result<Frame, Event> {
         let p = self.current.as_mut().unwrap();
-        if (p.data_len, p.fec_percent, p.block) != (data_len, fec_percent, block) {
-            return Err(Event::Pending);
-        }
-        let Some(b) = p.blocks.iter_mut().find(|b| (b.layout.first..b.layout.first + b.layout.data + b.layout.parity).contains(&index))
-        else {
-            return Err(Event::Pending);
-        };
-        let local = index - b.layout.first;
-        let payload = &datagram[HEADER_LEN..];
-        if b.done || b.shards[local].is_some() || payload.len() > PAYLOAD_LEN {
-            return Err(Event::Pending);
-        }
-        b.shards[local] = Some(payload.to_vec());
-        b.received += 1;
-        if local < b.layout.data {
-            b.data_received += 1;
-        }
-        if b.received < b.layout.data {
-            return Err(Event::Pending);
-        }
-        // Enough for this block: rebuild what it lost.
-        if b.data_received < b.layout.data && !fec::reconstruct(&mut b.shards, b.layout.data, PAYLOAD_LEN) {
-            return Err(Event::Pending);
-        }
-        b.done = true;
-        p.done += 1;
-        if p.done < p.blocks.len() {
+        if (p.fec_percent, p.block) != (fec_percent, block) || !p.add(index, data_len, payload) {
             return Err(Event::Pending);
         }
 
         let p = self.current.take().unwrap();
         self.last = Some(p.number);
-        let rebuilt: u64 = p.blocks.iter().map(|b| (b.layout.data - b.data_received) as u64).sum();
-        self.stats.shards += p.data_shards();
+        let rebuilt = (p.data.len() - p.received) as u64;
+        self.stats.shards += p.data.len() as u64;
         self.stats.shards_lost += rebuilt;
         if rebuilt > 0 {
             self.stats.recovered_frames += 1;
         }
-        let mut data = Vec::with_capacity(p.data_len);
-        for b in p.blocks {
-            for shard in b.shards.into_iter().take(b.layout.data) {
-                // Rebuilt shards are full length; the frame's last one is cut below.
-                data.extend_from_slice(&shard.expect("block complete"));
-            }
+        let mut data = Vec::with_capacity(p.data.len() * PAYLOAD_LEN);
+        for shard in p.data {
+            data.extend_from_slice(&shard.expect("block complete"));
         }
+        // The frame's last shard is full length if it was rebuilt.
         data.truncate(p.data_len);
         let parsed = (|| {
             let len = u16::from_le_bytes(data.get(..2)?.try_into().ok()?) as usize;
@@ -512,11 +582,11 @@ mod tests {
     fn parity_rebuilds_lost_datagrams() {
         let mut p = Packetizer::default();
         let mut r = Reassembler::default();
-        // 200 kB: five blocks (48, 48, 48, 4 data shards...) with 10% parity each.
+        // 200 kB: four blocks of 36 or 37 data shards with 10% parity each.
         let mut dg = packets_fec(&mut p, true, 200_000, 10);
         let data_shards = (200_000usize + 2 + 30).div_ceil(PAYLOAD_LEN);
         assert!(dg.len() > data_shards);
-        // Lose a burst of 3 in the first block and one datagram in every other block.
+        // Lose a burst of 3 and a datagram here and there.
         for i in [2, 3, 4] {
             dg[i].clear();
         }
@@ -540,10 +610,139 @@ mod tests {
     fn every_datagram_goes_out_once() {
         for (len, fec) in [(10, 0), (3000, 5), (217_000, 5), (217_000, 0), (450_000, 25)] {
             let dg = packets_fec(&mut Packetizer::default(), true, len, fec);
-            let mut indexes: Vec<u16> = dg.iter().map(|d| u16::from_le_bytes([d[10], d[11]])).collect();
+            let mut indexes: Vec<usize> = dg.iter().map(|d| u16::from_le_bytes([d[10], d[11]]) as usize).collect();
+            let shards = indexes.iter().filter(|&&i| i & PARITY == 0).count();
+            assert!(indexes.iter().take(shards).enumerate().all(|(i, n)| i == *n), "data first, in order");
+            let layout = blocks(shards * PAYLOAD_LEN, fec, BLOCK_SHARDS);
+            assert_eq!(layout.iter().map(|b| b.0).sum::<usize>(), shards, "{len} bytes, {fec}%");
+            assert!(layout.iter().all(|b| b.0 <= BLOCK_SHARDS && b.0 + 1 >= layout[0].0), "{len} bytes, {fec}%");
+            let parity: usize = layout.iter().map(|b| b.1).sum();
+            assert_eq!(indexes.len(), shards + parity, "{len} bytes, {fec}%");
+            assert!(parity * 100 >= shards * fec as usize, "{len} bytes, {fec}%: {parity} for {shards}");
             indexes.sort_unstable();
-            assert!(indexes.iter().enumerate().all(|(i, n)| i == *n as usize), "{len} bytes, {fec}%");
+            indexes.dedup();
+            assert_eq!(indexes.len(), dg.len(), "{len} bytes, {fec}%");
         }
+    }
+
+    /// A frame sent before its length is known, its bitstream arriving in parts of `part` bytes.
+    fn packets_in_parts(p: &mut Packetizer, idr: bool, bitstream: &[u8], part: usize, fec: u8) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        p.begin(&info(idr), fec, None);
+        for b in bitstream.chunks(part) {
+            p.write(b, |d| out.push(d.to_vec()));
+        }
+        p.finish(|d| out.push(d.to_vec()));
+        assert!(out.iter().all(|d| d.len() <= MAX_DATAGRAM));
+        out
+    }
+
+    fn noise(len: usize) -> Vec<u8> {
+        (0..len as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+    }
+
+    #[test]
+    fn frames_can_go_out_before_their_length_is_known() {
+        let (mut p, mut r) = (Packetizer::default(), Reassembler::default());
+        let overhead = 2 + postcard::to_allocvec(&info(true)).unwrap().len();
+        // Also lengths at which the last datagram is exactly full, or holds a single byte.
+        let full = 20 * PAYLOAD_LEN - overhead;
+        for len in [0, 1, 900, PAYLOAD_LEN - overhead, full - 1, full, full + 1, 217_000, 1_100_000] {
+            for (part, fec) in [(1000, 0), (17_000, 10), (usize::MAX, 10), (PAYLOAD_LEN, 25)] {
+                let bitstream = noise(len);
+                let dg = packets_in_parts(&mut p, true, &bitstream, part, fec);
+                // Whatever has to be waited for says the length.
+                let data = dg.iter().filter(|d| d[11] & 0x80 == 0).count();
+                assert!(dg[data - 1..].iter().all(|d| d[12..16] != [0; 4]), "{len} bytes in parts of {part}");
+                let out: Vec<_> = dg.iter().map(|d| r.push(d)).collect();
+                let at = out.iter().position(|x| x.is_ok()).expect("frame");
+                assert_eq!(at, data - 1, "complete with the last of the data");
+                assert_eq!(out[at].as_ref().unwrap().bitstream, bitstream);
+                // And whatever the order.
+                let mut dg = packets_in_parts(&mut p, true, &bitstream, part, fec);
+                dg.reverse();
+                let got = dg.iter().find_map(|d| r.push(d).ok()).expect("frame");
+                assert_eq!(got.bitstream, bitstream);
+            }
+        }
+        assert_eq!((r.stats.lost_frames, r.stats.dropped_frames), (0, 0));
+    }
+
+    #[test]
+    fn frames_of_unknown_length_survive_a_burst_anywhere() {
+        let (mut p, mut r) = (Packetizer::default(), Reassembler::default());
+        let bitstream = noise(217_000);
+        assert!(packets_fec(&mut p, true, 217_000, 10).iter().map(|d| r.push(d)).any(|x| x.is_ok()));
+        let count = packets_in_parts(&mut p, true, &bitstream, 9000, 10).len();
+        r.restart();
+        for start in 0..=count - 12 {
+            // The burst can take the only data shard that says the length.
+            let dg = packets_in_parts(&mut p, true, &bitstream, 9000, 10);
+            let got: Vec<_> = dg[..start].iter().chain(&dg[start + 12..]).filter_map(|d| r.push(d).ok()).collect();
+            assert_eq!(got.len(), 1, "burst at {start} of {count}");
+            assert_eq!(got[0].bitstream, bitstream, "burst at {start} of {count}");
+        }
+        assert_eq!(r.stats.lost_frames, 0);
+    }
+
+    #[test]
+    fn a_frame_is_as_well_protected_without_its_length() {
+        // If the blocks were chosen before the length is known, a small frame could end up in too
+        // many: 53 kB in four blocks with two parity shards each lost one frame in 130 at 2% loss.
+        for len in [10, 900, 53_000, 217_000, 1_100_000] {
+            let mut whole = Vec::new();
+            Packetizer::default().packetize(&info(true), &noise(len), 16, |d| whole.push(d.to_vec()));
+            let mut parts = packets_in_parts(&mut Packetizer::default(), true, &noise(len), 9000, 16);
+            for d in parts.iter_mut().filter(|d| d[12..16] == [0; 4]) {
+                d[12..16].copy_from_slice(&whole[0][12..16]);
+            }
+            assert!(parts == whole, "{len} bytes: the same datagrams but for the length");
+        }
+    }
+
+    #[test]
+    fn an_unfinished_frame_is_a_loss() {
+        let (mut p, mut r) = (Packetizer::default(), Reassembler::default());
+        assert!(packets(&mut p, true, 10).iter().map(|d| r.push(d)).any(|x| x.is_ok()));
+        // The encode failed half way: the rest never comes.
+        p.begin(&info(false), 10, None);
+        p.write(&noise(50_000), |d| assert_eq!(r.push(d), Err(Event::Pending)));
+        let next = packets(&mut p, true, 3000);
+        assert_eq!(r.push(&next[0]), Err(Event::Loss { frame: 2 }));
+        assert!(next[1..].iter().map(|d| r.push(d)).any(|x| x.is_ok()));
+        assert_eq!(r.stats.lost_frames, 1);
+        assert_eq!(r.stats.shards_lost, 1, "all that was sent arrived: {:?}", r.stats);
+    }
+
+    #[test]
+    fn nonsense_does_not_panic() {
+        // Headers whose fields contradict each other or the datagrams before them.
+        let mut x = 1u64;
+        let mut random = move |n: usize| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as usize % n
+        };
+        let (mut p, mut r) = (Packetizer::default(), Reassembler::default());
+        for i in 0..3000 {
+            let len = random(40_000);
+            let mut dg = match i % 2 {
+                0 => packets_fec(&mut p, true, len, random(40) as u8),
+                _ => packets_in_parts(&mut p, true, &noise(len), 5000, random(40) as u8),
+            };
+            for _ in 0..random(6) {
+                let (d, at) = (random(dg.len()), 10 + random(8));
+                dg[d][at] = random(256) as u8;
+                let cut = HEADER_LEN + random(dg[d].len() - HEADER_LEN + 1);
+                if random(3) == 0 {
+                    dg[d].truncate(cut);
+                }
+            }
+            for d in &dg {
+                let _ = r.push(d);
+            }
+        }
+        // And the next intact frame arrives.
+        assert!(packets_fec(&mut p, true, 50_000, 10).iter().map(|d| r.push(d)).any(|x| x.is_ok()));
     }
 
     #[test]
