@@ -66,11 +66,25 @@ pub fn text_on(bg: Color32) -> Color32 {
     }
 }
 
+/// The colour of status dots that are off. Grey in the pride themes too: their secondary text has
+/// a flag's colour, in which a dot would look like [`ok_color`].
+pub fn off_color(ui: &egui::Ui) -> Color32 {
+    let theme = ui.ctx().data(|d| d.get_temp::<Theme>(egui::Id::unique("openlink_theme"))).unwrap_or_default();
+    match flag_colors(theme) {
+        Some(_) => Color32::from_rgb(150, 148, 156),
+        None => ui.visuals().weak_text_color(),
+    }
+}
+
 /// The colour of things that are fine: green, or the flag's, fading through its stripes.
 pub fn ok_color(ui: &egui::Ui) -> Color32 {
     let theme = ui.ctx().data(|d| d.get_temp::<Theme>(egui::Id::unique("openlink_theme"))).unwrap_or_default();
     match flag_colors(theme) {
-        Some(flag) => flag_color(flag, ui.input(|i| i.time)),
+        Some(flag) => {
+            // Without the black stripes, in which the dot would vanish into the dark window.
+            let visible: Vec<Color32> = flag.iter().copied().filter(|c| *c != Color32::BLACK).collect();
+            flag_color(&visible, ui.input(|i| i.time))
+        }
         None => GREEN,
     }
 }
@@ -100,7 +114,7 @@ pub fn apply(ctx: &egui::Context, theme: Theme) {
     let mut v = match theme {
         Theme::Dark => dark_visuals(),
         Theme::Light => light_visuals(),
-        _ => flag_visuals(flag_colors(theme).unwrap_or(&TRANS)),
+        _ => flag_visuals(flag_palette(theme)),
     };
     let round = CornerRadius::same(6);
     for w in [
@@ -262,29 +276,89 @@ fn flag_colors(theme: Theme) -> Option<&'static [Color32]> {
     }
 }
 
-/// A dark egui theme tinted with a flag's colours: dark enough to read comfortably, with the
-/// flag on the controls and selections.
-fn flag_visuals(colors: &[Color32]) -> egui::Visuals {
-    // Skipping black stripes: buttons in that colour would vanish into the dark window.
-    let accent = colors.iter().copied().find(|c| c.intensity() > 0.1).unwrap_or(Color32::LIGHT_BLUE);
-    let accent2 = colors.get(colors.len() / 2).copied().unwrap_or(accent);
-    let base = Color32::from_rgb(18, 16, 24);
-    let panel = Color32::from_rgb(22, 20, 29);
-    let text = Color32::from_rgb(237, 234, 242);
+/// Which of a flag's colours goes where in the window.
+struct FlagPalette {
+    /// Tints the page's background.
+    page: Color32,
+    /// Darkened into the navigation, cards and buttons. Pale stripes turn brown or grey when
+    /// darkened, so where the flag has only those this is a stronger shade of one.
+    surface: Color32,
+    /// The selected page, main buttons and switches, at full strength.
+    selection: Color32,
+    /// Lines, links and secondary text. A lighter shade where the flag's own is hard to read.
+    light: Color32,
+}
 
+/// Chosen by hand for each flag: picking stripes by position gave white or black accents, which
+/// left several themes grey.
+fn flag_palette(theme: Theme) -> FlagPalette {
+    let rgb = Color32::from_rgb;
+    let palette = |page, surface, selection, light| FlagPalette { page, surface, selection, light };
+    match theme {
+        Theme::Dark | Theme::Light | Theme::Transgender => palette(TRANS[0], rgb(240, 90, 150), TRANS[0], TRANS[1]),
+        Theme::Lesbian => palette(LESBIAN[4], rgb(225, 60, 20), LESBIAN[1], rgb(240, 150, 205)),
+        Theme::Gay => palette(rgb(40, 90, 220), rgb(170, 60, 190), GAY[0], GAY[1]),
+        Theme::Bisexual => palette(rgb(0, 70, 210), rgb(170, 70, 165), BISEXUAL[0], rgb(240, 120, 185)),
+        Theme::Pansexual => palette(PANSEXUAL[2], PANSEXUAL[0], PANSEXUAL[1], rgb(110, 205, 255)),
+        Theme::Asexual => palette(rgb(150, 0, 150), ASEXUAL[1], ASEXUAL[3], rgb(215, 140, 215)),
+        Theme::Aromantic => palette(AROMANTIC[3], AROMANTIC[0], AROMANTIC[1], AROMANTIC[1]),
+        Theme::Nonbinary => palette(Color32::BLACK, NONBINARY[2], NONBINARY[0], rgb(205, 160, 240)),
+        Theme::Genderfluid => palette(rgb(60, 75, 230), GENDERFLUID[2], GENDERFLUID[0], GENDERFLUID[0]),
+        Theme::Intersex => palette(INTERSEX[1], rgb(150, 20, 205), INTERSEX[0], INTERSEX[0]),
+        Theme::Genderqueer => palette(rgb(90, 160, 40), rgb(150, 80, 210), GENDERQUEER[0], rgb(165, 215, 130)),
+        Theme::Femboy => palette(FEMBOY[3], rgb(225, 80, 165), FEMBOY[0], FEMBOY[3]),
+    }
+}
+
+/// A dark egui theme in a flag's colours: dark enough to read comfortably, with the flag plain
+/// to see on the navigation, cards, controls and selections.
+fn flag_visuals(p: FlagPalette) -> egui::Visuals {
+    let base = Color32::from_rgb(18, 16, 24);
     let mut v = egui::Visuals::dark();
-    v.panel_fill = panel;
-    v.window_fill = blend(base, accent, 0.06);
-    v.extreme_bg_color = blend(base, accent, 0.10);
-    v.faint_bg_color = blend(panel, accent2, 0.07);
-    v.weak_text_color = Some(blend(text, panel, 0.35));
-    v.selection.bg_fill = blend(base, accent, 0.65);
-    v.selection.stroke = Stroke::new(1.0, text_on(v.selection.bg_fill));
-    v.hyperlink_color = blend(accent2, Color32::WHITE, 0.25);
-    widget_colors(
-        &mut v,
-        [blend(panel, accent, 0.16), blend(panel, accent, 0.18), blend(panel, accent2, 0.32), blend(panel, accent, 0.55)],
-        text,
-    );
+    v.panel_fill = blend(base, p.page, 0.14);
+    v.window_fill = blend(base, p.surface, 0.18);
+    v.extreme_bg_color = blend(base, p.page, 0.05);
+    v.faint_bg_color = blend(base, p.surface, 0.24);
+    v.weak_text_color = Some(blend(p.light, Color32::WHITE, 0.35));
+    v.selection.bg_fill = p.selection;
+    v.selection.stroke = Stroke::new(1.0, text_on(p.selection));
+    v.hyperlink_color = p.light;
+    // The fills stop short of the full colour: the white text on them has to stay readable.
+    let fill = |t| blend(base, p.surface, t);
+    widget_colors(&mut v, [blend(base, p.light, 0.60), fill(0.48), fill(0.58), fill(0.66)], Color32::WHITE);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast ratio, 1 to 21.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |c: Color32| {
+            let [r, g, b, _] = egui::Rgba::from(c).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn flag_themes_stay_readable() {
+        for theme in Theme::ALL.into_iter().filter(|t| flag_colors(*t).is_some()) {
+            let v = flag_visuals(flag_palette(theme));
+            let w = &v.widgets;
+            let mut pairs = vec![("selection", v.selection.stroke.color, v.selection.bg_fill)];
+            for (name, bg) in [("page", v.panel_fill), ("card", v.faint_bg_color), ("menu", v.window_fill), ("field", v.extreme_bg_color)] {
+                pairs.extend([(name, Color32::WHITE, bg), (name, v.weak_text_color(), bg), (name, v.hyperlink_color, bg)]);
+            }
+            for (name, w) in [("idle", &w.inactive), ("hovered", &w.hovered), ("pressed", &w.active)] {
+                pairs.push((name, w.fg_stroke.color, w.weak_bg_fill));
+            }
+            for (name, fg, bg) in pairs {
+                let c = contrast(fg, bg);
+                assert!(c >= 4.5, "{}: {name} text has a contrast of {c:.1}", theme.label());
+            }
+        }
+    }
 }

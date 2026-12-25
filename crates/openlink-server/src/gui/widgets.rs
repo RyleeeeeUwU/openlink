@@ -123,7 +123,7 @@ pub fn notice(ui: &mut egui::Ui, level: Level, title: &str, text: &str, actions:
 
 /// A coloured dot and a text: green (or the flag's colours) when `ok`, grey otherwise.
 pub fn dot(ui: &mut egui::Ui, ok: bool, text: &str) {
-    let color = if ok { theme::ok_color(ui) } else { ui.visuals().weak_text_color() };
+    let color = if ok { theme::ok_color(ui) } else { theme::off_color(ui) };
     ui.horizontal(|ui| {
         marker(ui, Marker::Circle, color);
         ui.label(text);
