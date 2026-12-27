@@ -265,8 +265,7 @@ closing the window quits OpenLink.
 The logs land in `Downloads/openlink-logs-<date>.zip`.
 
 > [!WARNING]
-> The zip can contain your user, computer and network names and your Steam account name. Do not
-> attach it to a public issue: send it to the developers only.
+> The zip can contain your user, computer and network names and your Steam account name.
 
 ## Status
 
