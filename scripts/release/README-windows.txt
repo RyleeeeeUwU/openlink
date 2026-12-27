@@ -17,7 +17,7 @@ On the PC, once
 ---------------
 1. Unpack this folder where it can stay: SteamVR loads the driver from inside it.
 2. Close SteamVR and start openlink.exe. If Windows Firewall asks, allow OpenLink on private
-   networks.
+   and public networks: Windows treats the USB cable as a public one.
 3. On its Setup page, press "Install" next to whatever is marked: the SteamVR driver (older
    ones are removed) and the audio devices (asks for administrator rights once).
    If you move the folder later, do this again. install-driver.bat installs the driver without
@@ -32,11 +32,34 @@ Every time
 
 On the headset, once
 --------------------
-Installing an app from outside the Meta store needs developer mode (Meta Horizon app on your
-phone: Menu > Devices > your headset > Headset settings > Developer mode). Then install
-openlink-quest.apk with SideQuest, the Meta Quest Developer Hub, or:
+Update the headset to the latest Horizon OS. In its own browser, open
+    https://github.com/RyleeeeeUwU/openlink/releases/latest
+download the .apk and install it from the browser's downloads. This needs no developer mode.
+If the headset will not install it, turn on developer mode (Meta Horizon app on your phone:
+Menu > Devices > your headset > Headset settings > Developer mode) and install the .apk from
+the PC with SideQuest, the Meta Quest Developer Hub, or:
     adb install -r openlink-quest.apk
 It appears in the headset's library under "Unknown sources". Allow the microphone when asked.
+
+Troubleshooting
+---------------
+Wi-Fi works but the USB cable does not connect: Windows Firewall treats the cable as a public
+network and may keep the headset out. To let it in:
+1. Open the Start menu, type "powershell", right-click Windows PowerShell and pick "Run as
+   administrator".
+2. Paste this as one line and press Enter (it opens OpenLink's port to the cable and
+   your local network only):
+netsh advfirewall firewall add rule name="OpenLink USB cable" dir=in action=allow protocol=UDP localport=9757 remoteip=fe80::/10 profile=any
+3. Restart the OpenLink app on the headset.
+Without the command line: open "Allow an app through Windows Firewall" from the Start menu,
+press "Change settings" and tick openlink with both "Private" and "Public". If it is not
+listed, add openlink.exe with "Allow another app".
+Still blocked?
+- Press Win+R, run wf.msc, open "Inbound Rules" and disable every openlink rule with a red
+  blocked sign: Windows adds those if its firewall question was cancelled, and they win over
+  any that allow.
+- In Windows Security > Firewall & network protection > Public network, untick "Blocks all
+  incoming connections".
 
 Reporting a problem
 -------------------
@@ -49,7 +72,8 @@ Notes
 -----
 - Closing the window keeps OpenLink running in the system tray (next to the clock). Click its icon to
   open the window again; right-click it and pick "Quit OpenLink" to end it.
-- USB does not connect? Windows 10 may lack the driver for the headset's USB network link. If
+- USB does not connect? See "Troubleshooting" above for Windows Firewall first. Windows 10 may
+  also lack the driver for the headset's USB network link. If
   the headset is in developer mode, tick "ADB fallback" on the Connection page instead.
 - Controllers overshoot too much for your taste? Try "Precise" on the Tracking page.
 - The desktop app, the driver and the headset app must come from the same release: after

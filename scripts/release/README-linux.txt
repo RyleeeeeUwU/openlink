@@ -30,9 +30,12 @@ Every time
 
 On the headset, once
 --------------------
-Installing an app from outside the Meta store needs developer mode (Meta Horizon app on your
-phone: Menu > Devices > your headset > Headset settings > Developer mode). Then install
-openlink-quest.apk with SideQuest, the Meta Quest Developer Hub, or:
+Update the headset to the latest Horizon OS. In its own browser, open
+    https://github.com/RyleeeeeUwU/openlink/releases/latest
+download the .apk and install it from the browser's downloads. This needs no developer mode.
+If the headset will not install it, turn on developer mode (Meta Horizon app on your phone:
+Menu > Devices > your headset > Headset settings > Developer mode) and install the .apk from
+the PC with SideQuest, the Meta Quest Developer Hub, or:
     adb install -r openlink-quest.apk
 It appears in the headset's library under "Unknown sources". Allow the microphone when asked.
 

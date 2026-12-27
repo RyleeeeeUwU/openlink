@@ -181,6 +181,8 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
 ## Conventions
 
 - Comments and docs explain *why* (measurements, SteamVR quirks) in full sentences; keep that
-  style, and update `README.md`'s status table and `docs/ARCHITECTURE.md` when behaviour changes.
+  style, and update `README.md`'s status table, `docs/GUIDE.md` (the settings explained for users)
+  and `docs/ARCHITECTURE.md` when behaviour changes. `README.md`'s troubleshooting repeats the
+  testers' READMEs in `scripts/release/`: change both.
 - Linux-only modules are gated with `#[cfg(target_os = "linux")]`, Windows-only with
   `#[cfg(windows)]`; code both platforms share is gated `any(target_os = "linux", windows)`.
