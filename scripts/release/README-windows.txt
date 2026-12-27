@@ -17,9 +17,10 @@ On the PC, once
 ---------------
 1. Unpack this folder where it can stay: SteamVR loads the driver from inside it.
 2. Close SteamVR and start openlink.exe. If Windows Firewall asks, allow OpenLink on private
-   networks.
+   and public networks: Windows treats the USB cable as a public one.
 3. On its Setup page, press "Install" next to whatever is marked: the SteamVR driver (older
-   ones are removed) and the audio devices (asks for administrator rights once).
+   ones are removed) and the audio devices. For the USB cable, also press "Allow" next to
+   Windows Firewall if it is marked. The last two ask for administrator rights once each.
    If you move the folder later, do this again. install-driver.bat installs the driver without
    the app; install-driver.bat -Remove removes it.
 
@@ -49,7 +50,8 @@ Notes
 -----
 - Closing the window keeps OpenLink running in the system tray (next to the clock). Click its icon to
   open the window again; right-click it and pick "Quit OpenLink" to end it.
-- USB does not connect? Windows 10 may lack the driver for the headset's USB network link. If
+- USB does not connect? Look at "Windows Firewall" on the Setup page first. Windows 10 may
+  also lack the driver for the headset's USB network link. If
   the headset is in developer mode, tick "ADB fallback" on the Connection page instead.
 - Controllers overshoot too much for your taste? Try "Precise" on the Tracking page.
 - The desktop app, the driver and the headset app must come from the same release: after

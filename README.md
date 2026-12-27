@@ -103,8 +103,9 @@ cable before it looks on the LAN, in up to two ways:
 - **USB network link** (no developer mode): the app asks Horizon OS for the cable as a network
   link; the headset asks you once to allow it. The PC sees a new network adapter (Windows 11
   has the driver built in; Windows 10 needs the inbox UsbNcm driver bound by hand). Needs a
-  Horizon OS version with USB networking for apps (2.4/2.5 and later). If Windows asks whether
-  `openlink` may use the new (public) network, allow it.
+  Horizon OS version with USB networking for apps (2.4/2.5 and later). Windows treats this link
+  as a public network and its firewall keeps the headset out unless `openlink` is allowed there:
+  if the Setup page marks **Windows Firewall**, press **Allow**.
 - **ADB** (developer mode, USB debugging allowed), only with "ADB fallback" ticked below "USB
   cable": the desktop app runs `adb reverse` on every connected headset, if it finds `adb`
   (`ADB`, `PATH`, then the Android SDK's `platform-tools`), and whichever way is up first is

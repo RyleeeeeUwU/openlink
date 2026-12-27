@@ -158,7 +158,10 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   (`adb reverse` TCP 9757 tunnelling the datagrams, `protocol/src/usb.rs`, `client::UsbTunnel`),
   which the PC only offers with "ADB fallback" ticked (`usb_adb`, off by default).
   `server/src/usb.rs` relays both into the session from loopback, so the session sees a loopback
-  headset and ignores LAN ones in this mode. `mock-headset --usb-network IFINDEX` / `--usb`
+  headset and ignores LAN ones in this mode. Windows counts the USB link as a public network, so
+  its firewall drops the headset there without a rule: the Setup page checks and adds one
+  (`server/src/firewall.rs`, `openlink --allow-usb-firewall` run elevated).
+  `mock-headset --usb-network IFINDEX` / `--usb`
   test them without a headset.
 - **PC hotspot** ("PC hotspot" setting, `server/src/hotspot/`): the PC hosts "OpenLink
   streaming" on a chosen card and band (Windows Mobile Hotspot via WinRT

@@ -17,7 +17,10 @@
 mod abr;
 mod audio;
 mod config;
+#[cfg(windows)]
+mod elevate;
 mod encoder;
+mod firewall;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod glibc_compat;
 mod gui;
@@ -50,6 +53,12 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == audio::install::INSTALL_FLAG) {
         let report = args.get(i + 1).map(std::path::Path::new);
         std::process::exit(audio::install::install_main(report));
+    }
+    // The GUI's "Allow" for the firewall, likewise.
+    #[cfg(windows)]
+    if let Some(i) = args.iter().position(|a| a == firewall::ALLOW_FLAG) {
+        let report = args.get(i + 1).map(std::path::Path::new);
+        std::process::exit(firewall::allow_main(report));
     }
     let headless = args.iter().any(|a| a == "--headless");
     #[cfg(any(target_os = "linux", windows))]

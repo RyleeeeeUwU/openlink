@@ -594,6 +594,14 @@ installed on the PC:
   tells whether SteamVR blocked the driver after a crash. While SteamVR runs, a driver of another
   `PROTOCOL_VERSION` shows by its heartbeats (`Status::driver_mismatch`).
 - **Audio** (Windows): Steam's devices are listed *and* a playback stream opens on each output.
+- **Firewall** (Windows, only in "USB cable" mode; `server/src/firewall.rs`): whether a rule lets the
+  headset's datagrams in on a public network. Windows cannot identify the USB link, which has no
+  router, and counts it as public, while the rule its own dialog makes covers only the kinds of
+  network ticked there. A tester who had allowed private networks could stream over Wi-Fi; over the
+  cable both ends had the link up and no `Hello` arrived. The rules are read as text from the
+  registry (no administrator rights needed). "Allow" runs `openlink --allow-usb-firewall` elevated,
+  which adds a rule for UDP 9757 from `fe80::/10` and turns off rules that block `openlink.exe`
+  (Windows makes those when its dialog is cancelled, and they win over any that allow).
 
 `VR_PATHREG_OVERRIDE` (OpenVR's own variable) points all of it at another `openvrpaths.vrpath`,
 to try installing without touching the real one.

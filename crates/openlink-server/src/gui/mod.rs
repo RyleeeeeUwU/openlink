@@ -279,7 +279,7 @@ impl App {
             }
             // A dot where something is to be done.
             let checks = setup.checks.as_ref();
-            if page == Page::Setup && (st.driver_mismatch.is_some() || checks.is_some_and(|c| !c.all_ok())) {
+            if page == Page::Setup && (st.driver_mismatch.is_some() || checks.is_some_and(|c| !c.all_ok(self.over_usb()))) {
                 ui.painter().circle_filled(r.rect.right_center() - egui::vec2(16.0, 0.0), 4.0, theme::YELLOW);
             }
         }

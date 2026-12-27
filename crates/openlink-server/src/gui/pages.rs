@@ -43,11 +43,20 @@ impl App {
         }
     }
 
+    /// The headset is to connect over the USB cable, as saved.
+    pub(super) fn over_usb(&self) -> bool {
+        self.settings.lock().unwrap().connection == ConnectionMode::Usb
+    }
+
     /// The state in one line, and what to do next.
     fn next_step(&mut self, ui: &mut egui::Ui, st: &Status, setup: &Snapshot) {
         // A driver that talks to us works, whatever the files look like.
-        let needs_setup =
-            st.driver_mismatch.is_some() || (!st.driver_connected && setup.checks.as_ref().is_some_and(|c| !c.can_stream()));
+        let usb = self.over_usb();
+        let checks = setup.checks.as_ref();
+        let needs_setup = st.driver_mismatch.is_some()
+            || (!st.driver_connected && checks.is_some_and(|c| !c.can_stream()))
+            // Likewise, a headset that got through got through.
+            || (usb && st.headset.is_none() && checks.is_some_and(|c| c.firewall_in_the_way()));
         let start = if st.driver_connected { Action::None } else { Action::StartSteamVr };
         let (title, text, action) = if needs_setup {
             (
@@ -102,7 +111,7 @@ impl App {
                 dot(&mut c[1], on, if on { "SteamVR running" } else { "SteamVR not running" });
                 let (ok, text) = match &setup.checks {
                     None => (false, "Checking setup…"),
-                    Some(c) if c.all_ok() => (true, "Everything installed"),
+                    Some(c) if c.all_ok(usb) => (true, "Everything installed"),
                     Some(_) => (false, "Setup needs attention"),
                 };
                 dot(&mut c[2], ok, text);
@@ -147,7 +156,7 @@ impl App {
             return;
         };
         ui.horizontal(|ui| {
-            ui.weak(if c.all_ok() && st.driver_mismatch.is_none() {
+            ui.weak(if c.all_ok(self.over_usb()) && st.driver_mismatch.is_none() {
                 "Everything OpenLink needs on this PC is installed."
             } else {
                 "Work through the marked items from top to bottom."
@@ -164,9 +173,15 @@ impl App {
             self.driver_item(ui, st, c, setup);
             divider(ui);
             self.audio_item(ui, c, setup);
+            #[cfg(windows)]
+            if self.over_usb() {
+                divider(ui);
+                self.firewall_item(ui, c, setup);
+            }
         });
         outcome(ui, "The driver was not installed", &setup.driver_outcome);
         outcome(ui, "The audio devices were not installed", &setup.audio_outcome);
+        outcome(ui, "The firewall was not changed", &setup.firewall_outcome);
         let hint = "The headset app has to come from the same OpenLink release as this one. After updating, \
                     come back here to install the new driver.";
         ui.add(egui::Label::new(RichText::new(hint).small().weak()).wrap());
@@ -273,6 +288,37 @@ impl App {
             let label = if setup.installing_audio { "Installing…" } else { "Install" };
             if ui.add_enabled_ui(!setup.installing_audio, |ui| primary(ui, label)).inner.clicked() {
                 self.setup.install_audio();
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn firewall_item(&self, ui: &mut egui::Ui, c: &Checks, setup: &Snapshot) {
+        use crate::firewall::Firewall;
+        let text = match &c.firewall {
+            Firewall::Ready => "Lets the headset in over the USB cable.",
+            Firewall::Closed => {
+                "Keeps the headset out over the USB cable, which Windows treats as a public network. Allowing it \
+                 asks for administrator rights once."
+            }
+            Firewall::Blocked => {
+                "Is set to block OpenLink, so the headset cannot connect over the USB cable. Allowing it turns that \
+                 rule off and asks for administrator rights once."
+            }
+            Firewall::BlocksAll => {
+                "Blocks all incoming connections on public networks, which includes the USB cable. In Windows \
+                 Security > Firewall & network protection > Public network, untick \"Blocks all incoming connections\"."
+            }
+        };
+        let ok = !c.firewall_in_the_way();
+        item(ui, if ok { Item::Ok } else { Item::Problem }, "Windows Firewall", text, |ui| {
+            // That one is the user's to change: it is about every program.
+            if ok || c.firewall == Firewall::BlocksAll {
+                return;
+            }
+            let label = if setup.changing_firewall { "Allowing…" } else { "Allow" };
+            if ui.add_enabled_ui(!setup.changing_firewall, |ui| primary(ui, label)).inner.clicked() {
+                self.setup.allow_firewall();
             }
         });
     }
