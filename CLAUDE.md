@@ -97,7 +97,8 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   `[MAGIC][PROTOCOL_VERSION][postcard]`; video (`OLVD`) and audio (`OLAU`) have their own
   datagram framing on the same headset socket, so receivers check `video::is_video` /
   `audio::parse` before decoding control messages. Bump `PROTOCOL_VERSION` on any wire change.
-- **Clock domain**: the headset samples tracking at "now" (500 Hz, never predicting); the server
+- **Clock domain**: the headset samples tracking at "now" (500 Hz, predicting only the head: position
+  to the display, orientation 8 ms short of it, over the age `client/src/head.rs` measures); the server
   converts timestamps into the PC monotonic clock (`protocol::clock`, `time::monotonic_ns`) before
   forwarding, and the driver reports them with a negative `poseTimeOffset` so SteamVR does the
   predicting. Angular velocity is in **local** space. Controllers are real `oculus_touch` devices

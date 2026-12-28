@@ -48,8 +48,8 @@ snaps back. That is the floppy-saber feel.
 
 ### What OpenLink does (the Lighthouse / Link model)
 
-1. **Sample at now, never predict on the headset.** A dedicated thread calls `xrLocateSpace` with
-   `time = now` for the HMD and both grips at 500 Hz. It sends pose, `XrSpaceVelocity` (linear and
+1. **Sample controllers at now, never predict them on the headset.** (The head is another matter,
+   see 5.) A dedicated thread calls `xrLocateSpace` with `time = now` for both grips at 500 Hz. It sends pose, `XrSpaceVelocity` (linear and
    angular) and the sample timestamp.
 2. **Put the sample on the PC timeline.** NTP-style ping/pong runs over the same socket. The
    estimator (`protocol::clock`) keeps the median offset of the lowest-RTT quarter of a sliding
@@ -110,8 +110,26 @@ snaps back. That is the floppy-saber feel.
    move a slowly moving controller back and forth.
 4. **Stale data holds still.** If a sample is more than 100 ms old (a Wi-Fi stall), velocities
    are zeroed so SteamVR holds the pose instead of extrapolating it across the room.
-5. **Head error is fixed on the headset.** Each frame carries the pose SteamVR rendered it with.
-   The client reprojects from that pose to the actual display pose (Link and VD do the same).
+5. **The head is predicted on the headset, and its error fixed there.** SteamVR gets the head
+   practically without velocity (`HMD_VELOCITY_SCALE`), so it renders with the pose as sent: the
+   Quest runtime's prediction for the moment the picture will be seen. Each frame carries the pose
+   it was rendered with and the headset reprojects from that to the actual display pose (Link and
+   VD do the same).
+   - **Position goes all the way.** Without depth and motion vectors the Quest's reprojection only
+     turns the picture. A head position that is off is seen as the floor and everything near moving
+     along with the head. Until 0.3.0 position was predicted a quarter as far as orientation, and
+     testers' logs show what that left: 5-13 mm in ordinary play (95th percentile of 5 s), up to 31.
+     Simulated with noisy velocities at 45-60 ms, going all the way leaves a quarter to a third of
+     that when swaying, nodding or dodging, for 0.3-0.4 mm more noise with the head still. Judged on
+     a Quest 3 in Beat Saber, where the floor had moved with the head: fixed. (Not measured there
+     yet.) Orientation stays 8 ms short, which reprojection makes up.
+   - **How far that is** is measured, not tuned (`openlink-client`'s `HeadTiming`): the pose a
+     picture comes back with tells which sample it was rendered from, so that sample's age when the
+     picture is seen. The median of the last pictures is followed over a second. Up to 0.3.0 it was
+     corrected every 5 s from how far turning heads were ahead of their pictures; after a loading
+     game had doubled the latency for a moment, heads were predicted up to 28 ms too far.
+   - The headset logs both every 5 s: "head samples seen after" and "head prediction lead" for
+     turning (meant to be -8 ms) and moving (meant to be 0).
 
 ### Controllers are real `oculus_touch` devices
 
