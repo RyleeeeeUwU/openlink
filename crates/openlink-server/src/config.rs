@@ -1,6 +1,6 @@
 //! User settings, persisted as JSON in the platform config dir.
 
-use openlink_protocol::{Codec, DriverSettings, PredictionMode};
+use openlink_protocol::{Codec, DriverSettings, PredictionMode, Sharpening};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -127,6 +127,8 @@ pub struct Settings {
     /// `foveation_percent`: the same fraction of a 1.54x larger picture codes 2.4x the pixels,
     /// so an old value is not carried over either.)
     pub foveation_band_percent: u32,
+    /// The headset compositor's sharpening. Applies live.
+    pub sharpening: Sharpening,
     pub refresh_rate: f32,
     /// Let SteamVR's motion smoothing act: a game that cannot keep up runs at half rate, and the
     /// frames in between are synthesized. Off by default, because it changes how a game that only
@@ -175,6 +177,8 @@ impl Default for Settings {
             // 1746x1886 per eye, 6.6 MP for both: about 7.8 ms to encode on an RX 6800, which
             // fits 90 Hz; a 40% band's 8.9 MP took 10.2 ms and skipped frames).
             foveation_band_percent: 25,
+            // What looks best with Link's sharpening, which has the same choices.
+            sharpening: Sharpening::Normal,
             refresh_rate: 90.0,
             motion_smoothing: false,
             prediction: PredictionMode::OculusLink,
@@ -306,6 +310,13 @@ mod tests {
             assert!(!settings.motion_smoothing);
             assert_eq!(settings.prediction, super::PredictionMode::OculusLink);
         }
+    }
+
+    #[test]
+    fn sharpening_is_normal_unless_another_one_was_saved() {
+        let load = |json: &str| serde_json::from_str::<super::Settings>(json).unwrap().sharpening;
+        assert_eq!(load("{}"), super::Sharpening::Normal);
+        assert_eq!(load(r#"{"sharpening":"Off"}"#), super::Sharpening::Off);
     }
 
     /// A saved choice survives the change of the default.

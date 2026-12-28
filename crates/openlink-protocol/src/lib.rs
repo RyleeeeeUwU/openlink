@@ -32,7 +32,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: [u8; 4] = *b"OLNK";
 /// Bumped on any incompatible change to a message below.
-pub const PROTOCOL_VERSION: u16 = 22;
+pub const PROTOCOL_VERSION: u16 = 23;
 
 /// [`HeadsetInfo::high_refresh_rates`] by model name, for the headset to probe before it has a
 /// `HeadsetInfo`.
@@ -534,6 +534,20 @@ pub struct StreamConfig {
     /// The headset is on the PC's own hotspot rather than a router's Wi-Fi, which it cannot
     /// tell by itself: for its status screen.
     pub hotspot: bool,
+    /// How the headset's compositor sharpens the picture as it draws it onto the display.
+    pub sharpening: Sharpening,
+}
+
+/// The sharpening of Horizon OS's own compositor (`XR_FB_composition_layer_settings`), which
+/// has the same two kinds as Meta's Link. It costs the PC and the stream nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sharpening {
+    Off,
+    /// The cheap one.
+    #[default]
+    Normal,
+    /// More of the headset's GPU, and stronger: it can draw halos around text.
+    Quality,
 }
 
 impl StreamConfig {

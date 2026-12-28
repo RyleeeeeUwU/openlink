@@ -37,7 +37,8 @@ adb logcat -s OpenLink
   (`glibc_compat.rs`) so the Arch-built binary runs on glibc 2.34+; check `VERSION.txt`.
 - Server debug: `openlink --dump-video out.h265`, `openlink --encode-selftest 4128x2208 600 out.h265`.
   `openlink --convert-selftest SRC.rgba 5710x6172 3172x3428 out.gray` runs the downscale alone
-  (compare with `ffmpeg ... scale=...:flags=lanczos` for sharpness; 3172x3428 is a Quest 3's
+  (compare with `ffmpeg ... scale=...:flags=lanczos` for sharpness; a last argument of 30 times it
+  with a 30% foveation band; 3172x3428 is a Quest 3's
   SteamVR 100% and full-resolution stream size, so that source size gives the 1:1 case).
   `openlink --smooth-selftest PREVIOUS.rgba CURRENT.rgba SRC_WxH EYE_WxH out.gray [AHEAD]` runs
   motion smoothing's frame synthesis alone.
@@ -45,7 +46,7 @@ adb logcat -s OpenLink
 - Quest debug properties (`adb shell setprop …`): `debug.openlink.server <ip>` (skip LAN discovery),
   `debug.openlink.freeze 1`, `debug.openlink.swap_eyes 1`,
   `debug.openlink.layer_filter none|sharpen|quality-sharpen|supersample|quality-supersample`
-  (default: none; read live).
+  (unset: the Video page's sharpening; read live).
 - Server build needs PipeWire headers and clang (pipewire crate, bindgen); the video path needs
   a GPU with Vulkan Video H.265 encode.
 

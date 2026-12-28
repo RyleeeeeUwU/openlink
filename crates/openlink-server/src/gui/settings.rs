@@ -6,7 +6,7 @@ use super::App;
 use crate::config::{CodecPreference, ConnectionMode, HotspotBand};
 use crate::session::Status;
 use eframe::egui::{self, RichText};
-use openlink_protocol::{Codec, PredictionMode};
+use openlink_protocol::{Codec, PredictionMode, Sharpening};
 
 const CENTER_DETAILS: &str =
     "Streamed detail at the center of view, relative to what SteamVR renders at its 100% (the panel \
@@ -19,6 +19,10 @@ const FOVEATION_DETAILS: &str =
      the encoder has fewer pixels to code and spends the bitrate on the center. Where the GPU supports \
      quantization maps, the encoder also gives fewer bits to a ring around the lens center. 100% turns it \
      off, which is heavy at a 100% center: 2.4x the pixels of the panel.";
+const SHARPENING_DETAILS: &str =
+    "Done by the headset as it draws the picture, so it costs the PC and the stream nothing. Normal is the \
+     lightest. Quality is stronger and uses more of the headset's GPU; it can draw halos around text. Oculus \
+     Link has the same choices.";
 const REFRESH_DETAILS: &str =
     "Follows the refresh rate in SteamVR's video settings, and the other way round. Quest 3 on Horizon OS \
      v2.7 or later also runs at 144, 165 and 207 Hz, and at 240 Hz in developer mode with display scaling on. \
@@ -63,6 +67,14 @@ fn codec_label(c: CodecPreference) -> &'static str {
         CodecPreference::Fixed(Codec::Av1) => "AV1",
         CodecPreference::Fixed(Codec::H265) => "HEVC (H.265)",
         CodecPreference::Fixed(Codec::H264) => "H.264",
+    }
+}
+
+fn sharpening_label(s: Sharpening) -> &'static str {
+    match s {
+        Sharpening::Off => "Off",
+        Sharpening::Normal => "Normal",
+        Sharpening::Quality => "Quality",
     }
 }
 
@@ -135,6 +147,14 @@ impl App {
                             }
                         }),
                 );
+            });
+            divider(ui);
+            setting(ui, "Sharpening", "Makes edges and text crisper.", SHARPENING_DETAILS, |ui| {
+                egui::ComboBox::from_id_salt("sharpening").selected_text(sharpening_label(d.sharpening)).show_ui(ui, |ui| {
+                    for s in [Sharpening::Off, Sharpening::Normal, Sharpening::Quality] {
+                        ui.selectable_value(&mut d.sharpening, s, sharpening_label(s));
+                    }
+                });
             });
         });
 

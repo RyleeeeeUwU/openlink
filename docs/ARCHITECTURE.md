@@ -194,24 +194,38 @@ compositor's quality sharpening (halos around text), its normal sharpening, cont
 sharpening on the PC, and a Catmull-Rom upscale to the lens's density on the Quest (+5.5 ms of
 Quest GPU). Supersampling in SteamVR could not help either: whatever it renders is shrunk to the
 stream's size. SteamVR's render size now depends only on the headset, so a resolution change
-applies live. The Quest compositor filters the eye images plainly: with the center at the lens's
-density there is nothing to sharpen, and its quality sharpening (the default while the stream was
-panel-sized) drew halos around text (`debug.openlink.layer_filter` switches it live, for
-comparisons).
+applies live.
+
+**Sharpening** is the Quest compositor's own (`XR_FB_composition_layer_settings`), chosen on the
+Video page like Link's in the Oculus Debug Tool: off, normal (the default) or quality. It reaches
+the headset in `StreamConfig` and applies live; the PC does nothing for it, and the app's own frame
+is the same either way. Normal is the default because it looks best with Link; quality drew halos
+around text while the stream was panel-sized. For a while the eye images were drawn plainly, on the
+grounds that a center at the lens's density needs no sharpening.
+`debug.openlink.layer_filter` overrides the setting, for comparisons.
 
 **Downscaling.** Outside the foveation band, and wherever SteamVR or a game supersamples, the
 converter shrinks each eye. Each output pixel averages four bilinear taps spread over its
-footprint (a tent filter about 2 source texels wide); where the source is no larger than the
-output it takes one bilinear tap, and where a pixel maps 1:1 onto a texel centre (the whole
+footprint, and in and around the foveation band subtracts four more taken further out, which is
+what keeps the detail an average loses (`resample` in `rgba_to_nv12.comp`). Where the source is no
+larger than the output it takes one bilinear tap, and where a pixel maps 1:1 onto a texel centre (the whole
 foveation band when SteamVR renders at its 100%, which is exactly the stream's full-resolution
 size: `HeadsetInfo::render_size` rounds to even sizes for this) it reads that texel alone, so the
-center is an exact copy. Lanczos-2 stretched over the footprint was used for a while: closer to
-an ideal downscale on a zone plate (33-36 dB against FFmpeg's Lanczos, where four taps are 26 dB
-off), but it made no visible difference in the headset, where sharpness was limited by the
-stream's resolution at the center (above), and it cost latency on every frame. Both eyes of a
-Quest 3 picture rendered 1.5x supersampled (4758x5142 per eye, as Beat Saber at 1.5x renders),
-RX 6800: Lanczos 2.8 ms, four taps 0.75 ms; 1:1 (3172x3428), 0.6 ms
-(`openlink --convert-selftest`).
+center is an exact copy.
+
+Without the outer taps, and with a single tap for sources up to 1.25x larger, 150% in SteamVR came
+out softer than 100%. Shrunk to a Quest 2's 2464x2638, against FFmpeg's Lanczos (100%):
+
+| Source | Edge strength, before | now | PSNR, before | now |
+|---|---|---|---|---|
+| 3016x3228 (SteamVR at 150%) | 78% | 100% | 35.8 dB | 41.9 dB |
+| 5430x5812 (Beat Saber on top of that) | 82% | 97% | 38.4 dB | 40.5 dB |
+
+The outer taps fade out where foveation squeezes 1.5 pixels into one, so they cost next to nothing:
+0.29 instead of 0.27 ms for both eyes of the larger one with a 30% band on an RX 6800, 0.43 instead
+of 0.39 with 60%, and 0.65 instead of 0.52 without foveation (`openlink --convert-selftest`, which
+takes the band as an optional last argument). Lanczos-2 stretched over the footprint was used for a
+while, but took 2.8 ms where four taps took 0.75.
 
 **Windows capture.** The driver creates every swap texture (the compositor's and each
 application's) as a D3D11 texture with `D3D11_RESOURCE_MISC_SHARED`, on the adapter it names in
@@ -382,6 +396,15 @@ for. What could go without a worse or less smooth picture:
   and not just at the next regular correction. The sign for that is that even the most punctual of
   the last twelve came short: when a busy PC delays half of the pictures for some seconds, shifting
   does not help.
+- *The display's real rate.* The margin only holds if SteamVR's vsync is exactly as fast as the
+  display, and a display is not exactly as fast as it claims: a Quest 2 runs at 79.8, 89.8 and
+  119.7 Hz. The headset measures its period by counting display frames one by one
+  (`pacing::DisplayPeriod`). It used to divide 3 s by the nominal period, which on a Quest 2 counted
+  one period too many, so SteamVR ran at 80.13, 90.13 or 120.03 Hz. Pictures then drifted through
+  the whole display frame every few seconds, faster than the phase corrections could follow, and a
+  tester's headset repeated 16 of 600 refreshes in every 5 s at best, whatever the PC. A simulated
+  one with 1.8 ms of jitter repeats as many, and none with the right period. A Quest 3's display is
+  so close to its nominal rate that it never showed.
 - *Waiting for a late one.* If the picture is not there when the app's frame starts, the app waits
   for it, up to 1.9 ms at 90 Hz, instead of showing the last one again. Of 940 frames that waited,
   up to 3.4 ms in a test, none missed the display: the compositor needs a frame 12.4 ms before the
@@ -396,15 +419,6 @@ and no display frame was missed. Over Wi-Fi 6 it went from 35.1 to 29.9 ms (one 
 it was 26-28 ms instead of 32, except when the encoder, which needs 8.2 of the 8.3 ms a frame has
 there, fell a frame behind for some seconds, with either app.
 
-- *The display's real rate.* The margin only holds if SteamVR's vsync is exactly as fast as the
-  display, and a display is not exactly as fast as it claims: a Quest 2 runs at 79.8, 89.8 and
-  119.7 Hz. The headset measures its period by counting display frames one by one
-  (`pacing::DisplayPeriod`). It used to divide 3 s by the nominal period, which on a Quest 2 counted
-  one period too many, so SteamVR ran at 80.13, 90.13 or 120.03 Hz. Pictures then drifted through
-  the whole display frame every few seconds, faster than the phase corrections could follow, and a
-  tester's headset repeated 16 of 600 refreshes in every 5 s at best, whatever the PC. A simulated
-  one with 1.8 ms of jitter repeats as many, and none with the right period. A Quest 3's display is
-  so close to its nominal rate that it never showed.
 Picking the picture up later in every frame does not work: the runtime predicts display times from
 when the app finishes, so a wait counted back from the predicted time feeds on itself, and past a
 certain point the app fell to 10-20 fps. What is left is decoding, 4.7 ms and another 1.1 for every

@@ -3,10 +3,22 @@
 The details behind the desktop app's settings. To install OpenLink or fix a problem, start with the
 [README](../README.md).
 
+- [Resolution and sharpening](#resolution-and-sharpening)
 - [USB cable and Wi-Fi](#usb-cable-and-wi-fi)
 - [PC hotspot](#pc-hotspot-experimental)
 - [Controller prediction](#controller-prediction)
 - [What "Gather logs" collects](#what-gather-logs-collects)
+
+## Resolution and sharpening
+
+- **SteamVR's render resolution** sets what the PC renders; **Center resolution** on the Video page
+  sets what is streamed. At 100% and 100% the middle of the picture is sent pixel for pixel. A higher
+  resolution in SteamVR alone gives smoother edges and less shimmer, but not more detail.
+- **For more detail, raise both.** SteamVR's percentage counts all pixels and Center resolution counts
+  each side, so 120% here goes with 144% there. It takes more encoding and more bitrate.
+- **Sharpening** (Video page) makes edges and text crisper: Off, Normal (the default) or Quality,
+  the choices the Oculus Debug Tool has for Link. The headset does it, so it does not slow the PC or
+  the stream. Quality is stronger and can draw halos around text.
 
 ## USB cable and Wi-Fi
 

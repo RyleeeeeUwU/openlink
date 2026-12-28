@@ -434,6 +434,7 @@ fn stream_config(settings: &Settings, info: &HeadsetInfo) -> StreamConfig {
         speakers: settings.speakers,
         microphone: settings.microphone,
         hotspot: settings.connection == ConnectionMode::Hotspot,
+        sharpening: settings.sharpening,
     }
 }
 

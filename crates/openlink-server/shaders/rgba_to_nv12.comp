@@ -70,33 +70,44 @@ float unfoveate(float g, float full, float coded, float band, float b0, float c0
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
 // The colour at `uv` of a texture, filtered for an output pixel `footprint` (in UV) wide and
-// high. Lanczos-2 stretched over the footprint was used for a while: closer to an ideal
-// downscale on a zone plate (33-36 dB against FFmpeg's Lanczos, where this is 26 dB), but it
-// cost 2.8 ms for both eyes of a 1.5x supersampled Quest 3 picture against 0.75 ms here, latency
-// on every frame, and in the headset it made no visible difference: what limited sharpness was
-// the stream's resolution at the center of view (`HeadsetInfo::encoded_size`), not the filter.
-vec3 resample(sampler2D tex, vec2 uv, vec2 footprint) {
+// high. `detail` is 1 where the picture is kept at full resolution and falls to 0 where foveation
+// squeezes it.
+//
+// A plain average is what makes a downscale soft: of the contrast of details at three quarters
+// of the finest the stream can hold, four taps kept 76% and one bilinear tap (once used below
+// 1.25x, so at SteamVR's 150%) 74%, where FFmpeg's Lanczos keeps 88%. So where detail counts, four
+// more taps further out are subtracted, like Lanczos's negative lobes. Their distance and weight
+// are the best fit to an ideal downscale from 1.02x to 3x, and keep 88% as well. Lanczos-2 itself
+// was used for a while, but took almost four times as long as the four taps.
+vec3 resample(sampler2D tex, vec2 uv, vec2 footprint, float detail) {
     vec2 size = vec2(textureSize(tex, 0));
     vec2 texels = footprint * size;
-    // 1:1 on a texel centre: that texel, exactly. This is the whole foveation band when SteamVR
-    // renders at its 100%, which is exactly the full-resolution stream size
-    // (HeadsetInfo::render_size, even on purpose).
-    vec2 center = uv * size - 0.5;
-    vec2 snapped = floor(center + 0.5);
-    if (all(lessThan(texels, vec2(1.001))) && all(lessThan(abs(center - snapped), vec2(1e-3)))) {
-        return texelFetch(tex, clamp(ivec2(snapped), ivec2(0), ivec2(size) - 1), 0).rgb;
-    }
-    // No larger than the output (or barely): one bilinear tap. Four taps here would blur, as
-    // they did a 1:1 copy before the case above existed.
-    if (all(lessThan(texels, vec2(1.25)))) {
+    // No larger than the output: one bilinear tap.
+    if (all(lessThan(texels, vec2(1.001)))) {
+        // 1:1 on a texel centre: that texel, exactly. This is the whole foveation band when
+        // SteamVR renders at its 100%, which is exactly the full-resolution stream size
+        // (HeadsetInfo::render_size, even on purpose).
+        vec2 center = uv * size - 0.5;
+        vec2 snapped = floor(center + 0.5);
+        if (all(lessThan(abs(center - snapped), vec2(1e-3)))) {
+            return texelFetch(tex, clamp(ivec2(snapped), ivec2(0), ivec2(size) - 1), 0).rgb;
+        }
         return textureLod(tex, uv, 0.0).rgb;
     }
     // Larger (SteamVR or a game supersamples, and foveation squeezes the edges further): one tap
     // per output pixel would alias (shimmering edges, crawling grid lines), so average four taps
-    // spread over the pixel's footprint, a tent filter about 2 source texels wide.
-    vec2 q = 0.25 * footprint;
-    return 0.25 * (textureLod(tex, uv + vec2(-q.x, -q.y), 0.0).rgb + textureLod(tex, uv + vec2(q.x, -q.y), 0.0).rgb
-                 + textureLod(tex, uv + vec2(-q.x, q.y), 0.0).rgb + textureLod(tex, uv + vec2(q.x, q.y), 0.0).rgb);
+    // spread over the pixel's footprint.
+    vec2 q = mix(0.25, 0.3, detail) * footprint;
+    vec3 inner = 0.25 * (textureLod(tex, uv + vec2(-q.x, -q.y), 0.0).rgb + textureLod(tex, uv + vec2(q.x, -q.y), 0.0).rgb
+                       + textureLod(tex, uv + vec2(-q.x, q.y), 0.0).rgb + textureLod(tex, uv + vec2(q.x, q.y), 0.0).rgb);
+    if (detail <= 0.0) {
+        return inner;
+    }
+    vec2 o = 1.2 * footprint;
+    vec3 outer = 0.25 * (textureLod(tex, uv + vec2(-o.x, 0.0), 0.0).rgb + textureLod(tex, uv + vec2(o.x, 0.0), 0.0).rgb
+                       + textureLod(tex, uv + vec2(0.0, -o.y), 0.0).rgb + textureLod(tex, uv + vec2(0.0, o.y), 0.0).rgb);
+    float weight = detail * (0.137 + 0.704 / (texels.x * texels.y));
+    return clamp(inner + weight * (inner - outer), 0.0, 1.0);
 }
 
 vec3 sample_frame(ivec2 p) {
@@ -107,6 +118,7 @@ vec3 sample_frame(ivec2 p) {
     vec2 local = (vec2(p.x - eye * pc.eye_size.x, p.y) + 0.5) / vec2(pc.eye_size);
     // Size of this output pixel within the eye, as a fraction of the eye.
     vec2 px = 1.0 / vec2(pc.eye_size);
+    float detail = 1.0;
     if (pc.fov_band.x > 0.0) {
         vec4 s = pc.fov_start[eye];
         vec2 g = local * pc.fov_coded;
@@ -114,6 +126,9 @@ vec3 sample_frame(ivec2 p) {
         vec2 x = vec2(unfoveate(g.x, pc.fov_full.x, pc.fov_coded.x, pc.fov_band.x, s.x, s.y, width.x),
                       unfoveate(g.y, pc.fov_full.y, pc.fov_coded.y, pc.fov_band.y, s.z, s.w, width.y));
         local = x / pc.fov_full;
+        // Gone where an encoded pixel covers 1.5 full ones: about a third of the pixels take the
+        // extra taps, and none of those at the edges, which the lens blurs anyway.
+        detail = clamp(3.0 - 2.0 * max(width.x, width.y), 0.0, 1.0);
         px = width * pc.fov_coded / (vec2(pc.eye_size) * pc.fov_full);
     }
     vec4 b = pc.bounds[eye];
@@ -123,7 +138,7 @@ vec3 sample_frame(ivec2 p) {
     from = clamp(local - textureLod(shift, vec3(local, eye), 0.0).xy, vec2(0.0), vec2(1.0));
 #endif
     vec2 uv = mix(b.xy, b.zw, from);
-    vec3 c = eye == 0 ? resample(left_eye, uv, (b.zw - b.xy) * px) : resample(right_eye, uv, (b.zw - b.xy) * px);
+    vec3 c = eye == 0 ? resample(left_eye, uv, (b.zw - b.xy) * px, detail) : resample(right_eye, uv, (b.zw - b.xy) * px, detail);
     vec4 ob = pc.overlay_bounds[eye];
     if (any(notEqual(ob, vec4(0.0)))) {
         vec2 ouv = mix(ob.xy, ob.zw, local);

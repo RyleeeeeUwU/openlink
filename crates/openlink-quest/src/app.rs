@@ -20,12 +20,13 @@ use glam::{Quat, Vec3};
 use openlink_client::pacing::{Correction, DisplayPeriod};
 use openlink_client::status::{Phase, Via, CONNECTING_SHOWN, GONE_AFTER};
 use openlink_client::{Client, ClientState, FrameReporter};
-use openlink_protocol::{Fov, HeadsetInfo, Pose};
+use openlink_protocol::{Fov, HeadsetInfo, Pose, Sharpening};
 use openxr as xr;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use xr::sys::CompositionLayerSettingsFlagsFB as LayerFilter;
 
 const TRACKING_HZ: f64 = 500.0;
 /// `adb shell setprop debug.openlink.server 192.168.1.10` skips LAN discovery.
@@ -173,8 +174,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     // Debug: `adb shell setprop debug.openlink.swap_eyes 1` shows each eye the other's picture.
     let swap_eyes = system_property("debug.openlink.swap_eyes").as_deref() == Some("1");
     let (mut frozen, mut freeze_checked) = (false, std::time::Instant::now());
-    let mut layer_flags = layer_filter();
-    log::info!("compositor layer filter: {layer_flags:?} (available: {})", exts.fb_composition_layer_settings);
+    let mut debug_filter = debug_layer_filter();
+    let mut layer_flags = layer_filter(debug_filter, Sharpening::Off);
+    log::info!("compositor layer filters available: {}", exts.fb_composition_layer_settings);
     if swap_eyes {
         log::warn!("debug: eyes swapped");
     }
@@ -334,6 +336,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             taken_over = true;
         }
         if let Some(cfg) = &welcome {
+            let filter = layer_filter(debug_filter, cfg.sharpening);
+            if filter != layer_flags {
+                log::info!("compositor layer filter: {filter:?}");
+                layer_flags = filter;
+            }
             let size = (cfg.eye_width as i32, cfg.eye_height as i32);
             if eyes.first().is_none_or(|e| (e.width, e.height) != size) {
                 eyes = [0, 1].map(|_| create_eye(&session, size)).into_iter().collect::<Result<_, _>>()?;
@@ -375,11 +382,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 log::warn!("debug: picture {}", if now { "frozen" } else { "live" });
             }
             frozen = now;
-            let filter = layer_filter();
-            if filter != layer_flags {
-                log::info!("compositor layer filter: {filter:?}");
-                layer_flags = filter;
-            }
+            debug_filter = debug_layer_filter();
         }
         let period_ns = state.predicted_display_period.as_nanos();
         let latest = client.as_ref().filter(|_| !frozen).and_then(|c| c.output.next(woke_ns, period_ns));
@@ -464,7 +467,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             next: std::ptr::null(),
             layer_flags,
         };
-        let layer = if exts.fb_composition_layer_settings && layer_flags != xr::sys::CompositionLayerSettingsFlagsFB::EMPTY {
+        let layer = if exts.fb_composition_layer_settings && layer_flags != LayerFilter::EMPTY {
             let mut raw = layer.into_raw();
             raw.next = (&raw const settings).cast();
             // SAFETY: the same layer with `settings` chained; it and the views it points to
@@ -713,20 +716,26 @@ fn system_property(name: &str) -> Option<String> {
 }
 
 /// How the Quest compositor filters our eye images onto the display
-/// (`XR_FB_composition_layer_settings`). Plainly by default: the eye images carry the centre of
-/// view at the lens's density (`HeadsetInfo::encoded_size`), so there is nothing to sharpen, and
-/// the compositor's quality sharpening drew halos around text (Beat Saber's). It was the default
-/// while the stream was panel-sized and the compositor enlarged it 1.5x. `adb shell setprop
-/// debug.openlink.layer_filter` `sharpen` (normal), `quality-sharpen`, `supersample` or
-/// `quality-supersample` to compare, live.
-fn layer_filter() -> xr::sys::CompositionLayerSettingsFlagsFB {
-    use xr::sys::CompositionLayerSettingsFlagsFB as F;
+/// (`XR_FB_composition_layer_settings`): with the sharpening chosen in the desktop app, unless
+/// `adb shell setprop debug.openlink.layer_filter` names a filter, to compare them live.
+fn layer_filter(debug: Option<LayerFilter>, sharpening: Sharpening) -> LayerFilter {
+    debug.unwrap_or(match sharpening {
+        Sharpening::Off => LayerFilter::EMPTY,
+        Sharpening::Normal => LayerFilter::NORMAL_SHARPENING,
+        Sharpening::Quality => LayerFilter::QUALITY_SHARPENING,
+    })
+}
+
+/// `debug.openlink.layer_filter`: `none`, `sharpen` (normal), `quality-sharpen`, `supersample` or
+/// `quality-supersample`; anything else leaves it to the desktop app.
+fn debug_layer_filter() -> Option<LayerFilter> {
     match system_property("debug.openlink.layer_filter").as_deref() {
-        Some("sharpen") => F::NORMAL_SHARPENING,
-        Some("quality-sharpen") => F::QUALITY_SHARPENING,
-        Some("supersample") => F::NORMAL_SUPER_SAMPLING,
-        Some("quality-supersample") => F::QUALITY_SUPER_SAMPLING,
-        _ => F::EMPTY,
+        Some("none") => Some(LayerFilter::EMPTY),
+        Some("sharpen") => Some(LayerFilter::NORMAL_SHARPENING),
+        Some("quality-sharpen") => Some(LayerFilter::QUALITY_SHARPENING),
+        Some("supersample") => Some(LayerFilter::NORMAL_SUPER_SAMPLING),
+        Some("quality-supersample") => Some(LayerFilter::QUALITY_SUPER_SAMPLING),
+        _ => None,
     }
 }
 

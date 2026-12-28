@@ -1473,12 +1473,14 @@ pub fn selftest(args: &[String]) -> Result<()> {
     result
 }
 
-/// `openlink --convert-selftest SOURCE.rgba SRC_WxH EYE_WxH OUT.gray`: runs one eye-sized
+/// `openlink --convert-selftest SOURCE.rgba SRC_WxH EYE_WxH OUT.gray [BAND]`: runs one eye-sized
 /// picture through the converter (the downscale from SteamVR's render size to the encoded size)
 /// and writes the left eye's luma (`EYE_W` x `EYE_H`, 8-bit limited range), to compare with an
-/// ideal downscale (`ffmpeg ... -vf scale=...:flags=lanczos`) for sharpness.
+/// ideal downscale (`ffmpeg ... -vf scale=...:flags=lanczos`) for sharpness. With `BAND`, the
+/// picture is foveated as the setting of that percentage does, to time what a stream really
+/// takes; what is written is then the squeezed eye.
 pub fn convert_selftest(args: &[String]) -> Result<()> {
-    let usage = "usage: --convert-selftest SOURCE.rgba SRC_WxH EYE_WxH OUT.gray";
+    let usage = "usage: --convert-selftest SOURCE.rgba SRC_WxH EYE_WxH OUT.gray [BAND]";
     let size = |s: Option<&String>| -> Result<(u32, u32)> {
         let (w, h) = s.ok_or(usage)?.split_once('x').ok_or(usage)?;
         Ok((w.parse().map_err(|_| usage)?, h.parse().map_err(|_| usage)?))
@@ -1492,8 +1494,16 @@ pub fn convert_selftest(args: &[String]) -> Result<()> {
     }
     let ctx = Context::new(selftest_gpu()?)?;
     let d = &ctx.device;
+    let band = args.get(4).map(|b| b.parse()).transpose().map_err(|_| usage)?;
+    let stream = band.map(|band| {
+        // About a Quest's field of view: only the size of the band depends on it.
+        let fov = proto::Fov { angle_left: -0.94, angle_right: 0.7, angle_up: 0.77, angle_down: -0.96 };
+        let mirrored = proto::Fov { angle_left: -fov.angle_right, angle_right: -fov.angle_left, ..fov };
+        proto::StreamSize::new((ew, eh), &[fov, mirrored], 100, band)
+    });
+    let (ew, eh) = stream.map_or((ew, eh), |s| s.coded_eye_size());
     let (cw, ch) = (2 * ew, eh + eh % 2);
-    let mut converter = convert::Converter::new(&ctx, cw, ch, ew, eh, None)?;
+    let mut converter = convert::Converter::new(&ctx, cw, ch, ew, eh, stream.and_then(|s| s.foveation))?;
     let host = avk::MemoryPropertyFlags::HOST_VISIBLE | avk::MemoryPropertyFlags::HOST_COHERENT;
     // SAFETY: plain object creation, recording and submission on objects made here; the
     // device is idle before anything is destroyed.
