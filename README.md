@@ -218,7 +218,8 @@ Home page says that it could not, or the microphone was already in use by anothe
 3. Do the same on the **Recording** tab, with exactly the same format: the bit depth matters, too.
 4. Restart the apps that use the microphone.
 
-If the device is there twice (one is called "2- Steam Streaming Microphone"), set both.
+If the device is there twice (one is called "2- Steam Streaming Microphone"), close SteamVR and press
+**Remove duplicates** on OpenLink's Setup page first.
 
 </details>
 
