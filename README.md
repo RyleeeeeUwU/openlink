@@ -30,7 +30,9 @@
 - **Feels like Oculus Link.** Controller prediction is a 1 to 1 replica of Link's. Perfect for
   Beat Saber players!
 - **A real SteamVR headset.** Games, the dashboard and overlays behave as on a native one.
-- **Fast.** Zero-copy hardware encoding on AMD and NVIDIA.
+- **Fast.** Zero-copy hardware encoding on AMD and NVIDIA. From the game handing over a frame to the
+  headset showing it takes 27 ms over USB, or 30 ms over Wi-Fi 6 (Quest 3 at 90 Hz, Windows,
+  RX 6800, 160 Mbit/s).
 - **Sharp.** The headset sharpens the picture itself, at no cost to the PC or the stream.
 - **Windows and Linux.** Both are equal targets.
 - **Cable or Wi-Fi.** USB streaming without ADB, or 5 and 6 GHz Wi-Fi with adaptive bitrate and
