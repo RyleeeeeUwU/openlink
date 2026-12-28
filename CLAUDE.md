@@ -125,6 +125,8 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   `encode.rs` sets QP per frame through CBR's min/max QP, `SoftRateControl`; its constant-QP
   mode is 3x slower) and always writes SAO slice syntax (so the SPS enables SAO). NVIDIA needs a
   16x16 minimum coding block and LOW_LATENCY tuning to be fast (44 → 5.7 ms per full frame).
+  NVIDIA's CBR takes at most 120 Mbit/s, so a higher setting turns it off for a bounded
+  `SoftRateControl` (`own_rate_above_max`; not yet run on an NVIDIA GPU).
   These per-vendor choices live in `encode::Quirks`, keyed on the Vulkan vendor ID. Windows,
   and AMD and NVIDIA on Linux, pipeline encodes (`Quirks::pipelined`: two source images, a
   finisher thread). Never time

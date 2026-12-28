@@ -435,10 +435,19 @@ and source did the same frame in under 9 ms. The differences, also in `encode::Q
   16 ms at level 1 (the level AMD uses), with 0.2 dB lower PSNR. Levels 0-2 are the same
   encoder under LOW_LATENCY, 3 and 4 take 12-14 ms for 0.04 dB. Every encode completes
   before the next is submitted, so the tuning adds no lookahead or delay.
-- Its CBR holds the bitrate, so it runs as plain CBR without `SoftRateControl`, SAO off and the
-  reset submitted on its own, as on RADV. It requires the H.265 rate control layer struct
+- Its CBR holds the bitrate, so up to the driver's limit (below) it runs as plain CBR without
+  `SoftRateControl`, SAO off and the reset submitted on its own, as on RADV. It requires the H.265 rate control layer struct
   chained to every layer, even with no QP limits (optional in the spec): without it CBR fails
   with `VK_ERROR_INITIALIZATION_FAILED` at `vkEndCommandBuffer`. It is chained everywhere.
+- Its rate control takes at most 120 Mbit/s (`maxBitrate`; RTX 4080 SUPER, driver 610.88): a
+  tester's 180-200 Mbit/s setting streamed at 116-120. Only the driver's rate control has that
+  limit, so with a higher setting it is turned off and `SoftRateControl` gives each frame its
+  QP (`Quirks::own_rate_above_max`). It is the bounded kind there: an IDR is kept to about two
+  frames' worth, going by the last one, and the second frame in a row over twice the target is
+  answered with the QP that fits it. If the first frame fails, the next pipeline is back on CBR
+  at the limit. Not yet run on an NVIDIA GPU. On RADV with the limit faked, a detailed moving
+  scene took 190 of 200 Mbit/s, 0.6 dB better than CBR at 120, at the same encode time. Simple
+  scenes take less than asked for, as the QP stops at 10.
 - Its encoder reads up to 512 bytes past the end of the quantization delta map (see foveated
   encoding below), though the driver asks for no more memory than the map takes. Where the map
   ended within 256 bytes of a page boundary with nothing mapped after it, the first frame at that
