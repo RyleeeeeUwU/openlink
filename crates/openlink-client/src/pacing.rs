@@ -60,6 +60,58 @@ pub fn wait_ns(period_ns: i64) -> i64 {
     (period_ns / 6).clamp(0, 2_000_000)
 }
 
+/// Display time a [`DisplayPeriod`] measurement spans.
+const MEASURE_NS: i64 = 3_000_000_000;
+/// Display frames that may pass between two of the app's without starting over: how many it was
+/// is certain while they add up to less than half a period of error (at 2% off, 25 frames).
+const MEASURE_GAP: i64 = 20;
+
+/// The display's real frame period, from the times the runtime predicts for the app's frames.
+///
+/// The display is not exactly as fast as it claims: a Quest 2 runs at 79.8, 89.8 and 119.7 Hz
+/// while its runtime says 80, 90 and 120. The periods are therefore counted from one frame to
+/// the next, where that error is far too small to matter. Dividing the whole 3 s by the nominal
+/// period instead found one period too many on that headset (241 for 240), so SteamVR was paced
+/// to 80.13, 90.13 and 120.03 Hz: up to 4 ms more every second than the phase corrections can
+/// take back, and every few seconds a picture too many that had to be dropped.
+#[derive(Debug, Default)]
+pub struct DisplayPeriod {
+    /// Display time the measurement began at, and of the last frame.
+    span: Option<(i64, i64)>,
+    periods: i64,
+    nominal_ns: i64,
+}
+
+impl DisplayPeriod {
+    /// The app's next frame will be shown at `display_ns`; the runtime calls the period
+    /// `nominal_ns`. Every few seconds, returns the measured one.
+    pub fn frame(&mut self, display_ns: i64, nominal_ns: i64) -> Option<i64> {
+        if nominal_ns <= 0 {
+            return None;
+        }
+        // Another refresh rate: what was counted is of no use.
+        if (nominal_ns - self.nominal_ns).abs() > self.nominal_ns / 100 {
+            self.span = None;
+        }
+        self.nominal_ns = nominal_ns;
+        let steps = self.span.map(|(_, last)| (display_ns - last + nominal_ns / 2).div_euclid(nominal_ns));
+        let (Some((began, _)), Some(steps @ 0..=MEASURE_GAP)) = (self.span, steps) else {
+            self.span = Some((display_ns, display_ns));
+            self.periods = 0;
+            return None;
+        };
+        self.span = Some((began, display_ns));
+        self.periods += steps;
+        if display_ns - began < MEASURE_NS || self.periods == 0 {
+            return None;
+        }
+        let measured = (display_ns - began) / self.periods;
+        self.span = Some((display_ns, display_ns));
+        self.periods = 0;
+        Some(measured)
+    }
+}
+
 /// How to move SteamVR's vsync so that pictures arrive with the right margin.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Correction {
@@ -300,7 +352,18 @@ mod tests {
         stream_at(PERIOD, frames, phase_ms, late)
     }
 
-    fn stream_at(period: f64, frames: usize, phase_ms: f64, mut late: impl FnMut(usize, &mut Noise) -> f64) -> Shown {
+    fn stream_at(period: f64, frames: usize, phase_ms: f64, late: impl FnMut(usize, &mut Noise) -> f64) -> Shown {
+        stream_paced(period, period, frames, phase_ms, late)
+    }
+
+    /// `pc_period`: SteamVR's, which should be the display's (`period`).
+    fn stream_paced(
+        period: f64,
+        pc_period: f64,
+        frames: usize,
+        phase_ms: f64,
+        mut late: impl FnMut(usize, &mut Noise) -> f64,
+    ) -> Shown {
         let mut pictures = Pictures::default();
         let mut noise = Noise(7);
         let mut out = Shown::default();
@@ -309,10 +372,10 @@ mod tests {
         let (mut made, mut on_the_way) = (0usize, VecDeque::<(f64, f64)>::new());
         for frame in 0..frames {
             let woke = frame as f64 * period + phase_ms * MS + 0.1 * MS * noise.normal();
-            while (made as f64) * period <= woke + period {
+            while (made as f64) * pc_period <= woke + period {
                 let step = pending_shift.clamp(-0.1 * MS, 0.1 * MS);
                 (shift, pending_shift) = (shift + step, pending_shift - step);
-                let usual = made as f64 * period + shift;
+                let usual = made as f64 * pc_period + shift;
                 let at = usual + late(made, &mut noise) * MS;
                 // Pictures leave the decoder in order.
                 let at = on_the_way.back().map_or(at, |b| at.max(b.0 + 0.5 * MS));
@@ -375,6 +438,63 @@ mod tests {
             assert!((mean - 3.0).abs() < 0.3, "{hz} Hz: taken {mean} ms after arriving");
             assert!(ages.iter().all(|a| *a < 3.0 + 0.8 * period), "{hz} Hz: a frame late");
             assert!(s.repeats.iter().all(|f| *f < 1800), "{hz} Hz: {:?}", s.repeats);
+        }
+    }
+
+    /// What [`DisplayPeriod`] measures for a display of `real_hz` called `nominal_hz`, whose app
+    /// skips the display frames `skipped` says.
+    fn measured_hz(real_hz: f64, nominal_hz: f64, skipped: impl Fn(usize) -> bool) -> Vec<f64> {
+        let mut period = DisplayPeriod::default();
+        let mut noise = Noise(3);
+        (0..4000)
+            .filter(|i| !skipped(*i))
+            .filter_map(|i| {
+                let shown = i as f64 * 1e9 / real_hz + 0.05 * MS * noise.normal();
+                period.frame(shown as i64, (1e9 / nominal_hz) as i64)
+            })
+            .map(|ns| 1e9 / ns as f64)
+            .collect()
+    }
+
+    #[test]
+    fn measures_a_display_that_is_not_as_fast_as_it_claims() {
+        // A Quest 2, by its own count of display frames; then exact, and too fast.
+        for (real, nominal) in [(79.8, 80.0), (89.8, 90.0), (119.7, 120.0), (90.0, 90.0), (207.0, 207.0), (73.0, 72.0)] {
+            for skipped in [(|_| false) as fn(usize) -> bool, |i| i % 7 == 0, |i| i % 500 < 9, |i| i % 900 < 60] {
+                let hz = measured_hz(real, nominal, skipped);
+                assert!(hz.len() > 3, "{real} Hz: {hz:?}");
+                assert!(hz.iter().all(|h| (h - real).abs() < 0.02), "{real} Hz: {hz:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn measures_a_new_refresh_rate_from_scratch() {
+        let mut period = DisplayPeriod::default();
+        let (mut shown, mut measured) = (0, Vec::new());
+        for (real, nominal) in [(8_354_000, 8_333_333), (12_531_000, 12_500_000), (8_354_000, 8_333_333)] {
+            // Two and a half measurements, so the switch comes in the middle of one.
+            for _ in 0..7_500_000_000 / real {
+                shown += real;
+                measured.extend(period.frame(shown, nominal).map(|m| (m, real)));
+            }
+        }
+        assert_eq!(measured.len(), 6, "{measured:?}");
+        assert!(measured.iter().all(|(m, real)| m == real), "{measured:?}");
+    }
+
+    #[test]
+    fn a_quest_2_gets_every_picture_once_it_is_paced_to_its_real_rate() {
+        for (real, nominal) in [(79.8, 80.0), (89.8, 90.0), (119.7, 120.0)] {
+            let pc = measured_hz(real, nominal, |_| false)[0];
+            let irregular = |pc_hz: f64| {
+                let s = stream_paced(1e9 / real, 1e9 / pc_hz, 9000, 5.0, |_, n| 0.6 * n.normal());
+                s.repeats.iter().filter(|f| **f >= 900).count()
+            };
+            assert!(irregular(pc) <= 2, "{real} Hz paced to {pc}: {}", irregular(pc));
+            // The rate it was paced to before: one period too many counted in 3 s.
+            let miscounted = real * (3.0 * nominal + 1.0) / (3.0 * nominal);
+            assert!(irregular(miscounted) > 20, "{real} Hz paced to {miscounted}: {}", irregular(miscounted));
         }
     }
 

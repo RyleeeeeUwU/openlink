@@ -17,7 +17,7 @@ use crate::status::StatusScreen;
 use crate::tracking::{Actions, XrTracking};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use glam::{Quat, Vec3};
-use openlink_client::pacing::Correction;
+use openlink_client::pacing::{Correction, DisplayPeriod};
 use openlink_client::status::{Phase, Via, CONNECTING_SHOWN, GONE_AFTER};
 use openlink_client::{Client, ClientState, FrameReporter};
 use openlink_protocol::{Fov, HeadsetInfo, Pose};
@@ -169,7 +169,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut event_storage = xr::EventDataBuffer::new();
     let mut quit = false;
     let mut stats = Stats::default();
-    let mut period_window: Option<(i64, std::time::Instant)> = None;
+    let mut display_period = DisplayPeriod::default();
     // Debug: `adb shell setprop debug.openlink.swap_eyes 1` shows each eye the other's picture.
     let swap_eyes = system_property("debug.openlink.swap_eyes").as_deref() == Some("1");
     let (mut frozen, mut freeze_checked) = (false, std::time::Instant::now());
@@ -246,20 +246,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         // Measure the display's real period (display times span whole periods, even across
         // skipped frames) and pace SteamVR to it.
-        let t = state.predicted_display_time.as_nanos();
-        match period_window {
-            None => period_window = Some((t, std::time::Instant::now())),
-            Some((t0, since)) if since.elapsed() >= Duration::from_secs(3) => {
-                let nominal = state.predicted_display_period.as_nanos().max(1);
-                let periods = ((t - t0) as f64 / nominal as f64).round();
-                if periods >= 1.0 {
-                    if let Some(c) = &client {
-                        c.reporter.display_period(((t - t0) as f64 / periods).round() as i64);
-                    }
-                }
-                period_window = Some((t, std::time::Instant::now()));
+        let shown_ns = state.predicted_display_time.as_nanos();
+        if let Some(period) = display_period.frame(shown_ns, state.predicted_display_period.as_nanos()) {
+            if let Some(c) = &client {
+                c.reporter.display_period(period);
             }
-            Some(_) => {}
         }
         stream.begin().map_err(e("xrBeginFrame"))?;
 
@@ -366,7 +357,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     Ok(()) => {
                         log::info!("display refresh rate {} Hz", cfg.refresh_rate);
                         // Measure the new rate's period from scratch, not across the switch.
-                        period_window = None;
+                        display_period = DisplayPeriod::default();
                     }
                     Err(err) => log::warn!("cannot switch to {} Hz: {err}", cfg.refresh_rate),
                 }

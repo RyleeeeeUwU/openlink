@@ -396,6 +396,15 @@ and no display frame was missed. Over Wi-Fi 6 it went from 35.1 to 29.9 ms (one 
 it was 26-28 ms instead of 32, except when the encoder, which needs 8.2 of the 8.3 ms a frame has
 there, fell a frame behind for some seconds, with either app.
 
+- *The display's real rate.* The margin only holds if SteamVR's vsync is exactly as fast as the
+  display, and a display is not exactly as fast as it claims: a Quest 2 runs at 79.8, 89.8 and
+  119.7 Hz. The headset measures its period by counting display frames one by one
+  (`pacing::DisplayPeriod`). It used to divide 3 s by the nominal period, which on a Quest 2 counted
+  one period too many, so SteamVR ran at 80.13, 90.13 or 120.03 Hz. Pictures then drifted through
+  the whole display frame every few seconds, faster than the phase corrections could follow, and a
+  tester's headset repeated 16 of 600 refreshes in every 5 s at best, whatever the PC. A simulated
+  one with 1.8 ms of jitter repeats as many, and none with the right period. A Quest 3's display is
+  so close to its nominal rate that it never showed.
 Picking the picture up later in every frame does not work: the runtime predicts display times from
 when the app finishes, so a wait counted back from the predicted time feeds on itself, and past a
 certain point the app fell to 10-20 fps. What is left is decoding, 4.7 ms and another 1.1 for every
