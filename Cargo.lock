@@ -2257,7 +2257,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openlink-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "env_logger",
  "glam",
@@ -2268,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "openlink-driver"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "dirs",
  "glam",
@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "openlink-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ash",
  "libc",
@@ -2295,7 +2295,7 @@ dependencies = [
 
 [[package]]
 name = "openlink-quest"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "openlink-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ash",
  "dirs",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "openlink-tracking"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "glam",
  "openlink-protocol",
