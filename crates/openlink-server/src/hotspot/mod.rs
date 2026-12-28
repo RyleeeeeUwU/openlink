@@ -29,6 +29,8 @@ use linux as platform;
 mod windows;
 #[cfg(windows)]
 use self::windows as platform;
+#[cfg(windows)]
+pub(crate) use self::windows::ip_adapters;
 #[cfg(not(any(target_os = "linux", windows)))]
 mod unsupported;
 #[cfg(not(any(target_os = "linux", windows)))]

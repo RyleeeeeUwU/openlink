@@ -65,6 +65,8 @@ pub struct Status {
     /// Linux: why SteamVR's dashboard is invisible and how to fix it, when a SteamVR client
     /// renders on another GPU than SteamVR (`steamvr_gpu.rs`).
     pub steamvr_gpu: Option<String>,
+    /// VPNs running on this PC, which may keep a headset from connecting (`vpn.rs`).
+    pub vpn: crate::vpn::VpnStatus,
 }
 
 /// The two ways a headset streams over its USB cable (see `usb.rs`).
@@ -83,6 +85,9 @@ pub struct AudioStatus {
     /// The OpenLink microphone exists.
     pub microphone: bool,
     pub error: Option<String>,
+    /// Windows: why the headset's voice may sound distorted, and what to do about it, when the
+    /// virtual microphone is set to unsuitable formats (`audio::microphone_format_problem`).
+    pub microphone_format: Option<String>,
     /// Live signal levels, for the meters in the window.
     pub levels: Arc<AudioLevels>,
 }

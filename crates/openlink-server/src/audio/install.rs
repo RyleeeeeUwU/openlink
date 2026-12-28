@@ -18,7 +18,7 @@
 //! always the Steam service's own folder, which it unpacks them into. Installing here means
 //! creating the device and binding the package to it, as `devcon install` does (Windows adds the
 //! package to its driver store on the way), which needs administrator rights: the GUI runs
-//! `openlink --install-audio-devices` elevated ([`install_elevated`]), which ends up in
+//! `openlink --install-audio-devices` elevated ([`crate::elevate`]), which ends up in
 //! [`install`].
 //!
 //! The SteamVR driver then names both as the headset's audio devices
@@ -36,9 +36,6 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_PRESENT, DN_HAS_PROBLEM, HDEVINFO, INSTALLFLAG_FORCE, SPDRP_HARDWAREID, SP_CLASSINSTALL_HEADER,
     SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
-use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 
 /// The command-line flag the elevated helper runs with, followed by the file it reports to.
 pub const INSTALL_FLAG: &str = "--install-audio-devices";
@@ -64,68 +61,6 @@ pub const MICROPHONE: Driver = Driver {
     hardware_id: r"ROOT\SteamStreamingMicrophone",
 };
 pub const DRIVERS: [&Driver; 2] = [&SPEAKERS, &MICROPHONE];
-
-/// Runs this executable elevated (Windows asks for consent) to [`install`] the devices, and
-/// waits for it. Blocks for as long as the consent dialog and the installation take.
-pub fn install_elevated() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find openlink.exe: {e}"))?;
-    let report = std::env::temp_dir().join(format!("openlink-audio-install-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&report);
-    let params = HSTRING::from(format!("{INSTALL_FLAG} \"{}\"", report.display()));
-    let file = HSTRING::from(exe.as_os_str());
-    let verb = HSTRING::from("runas");
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        lpVerb: PCWSTR(verb.as_ptr()),
-        lpFile: PCWSTR(file.as_ptr()),
-        lpParameters: PCWSTR(params.as_ptr()),
-        // openlink.exe is a console program: no window for the helper.
-        nShow: 0, // SW_HIDE
-        ..Default::default()
-    };
-    // SAFETY: `info` and the strings it points to outlive the call; the process handle it
-    // returns is waited on and closed here.
-    unsafe {
-        if let Err(e) = ShellExecuteExW(&mut info) {
-            return Err(if e.code() == ERROR_CANCELLED.to_hresult() {
-                "installation cancelled: Windows asks for administrator consent to add audio devices".into()
-            } else {
-                format!("cannot start the installer: {e}")
-            });
-        }
-        let process = info.hProcess;
-        WaitForSingleObject(process, INFINITE);
-        let mut code = 1u32;
-        let _ = GetExitCodeProcess(process, &mut code);
-        let _ = CloseHandle(process);
-        let text = std::fs::read_to_string(&report).unwrap_or_default();
-        let _ = std::fs::remove_file(&report);
-        match (code, text.trim()) {
-            (0, t) => Ok(t.to_string()),
-            (_, "") => Err(format!("the installer failed (exit code {code})")),
-            (_, t) => Err(t.to_string()),
-        }
-    }
-}
-
-/// The elevated helper: installs both devices and writes the outcome to `report` for
-/// [`install_elevated`]. Returns the process's exit code.
-pub fn install_main(report: Option<&Path>) -> i32 {
-    let result = install();
-    let (code, text) = match &result {
-        Ok(t) => (0, t.clone()),
-        Err(e) => (1, e.clone()),
-    };
-    match &result {
-        Ok(t) => log::info!("audio devices: {t}"),
-        Err(e) => log::error!("audio devices: {e}"),
-    }
-    if let Some(p) = report {
-        let _ = std::fs::write(p, text);
-    }
-    code
-}
 
 /// Makes sure both devices exist, are enabled and use Steam's driver. Needs administrator
 /// rights.

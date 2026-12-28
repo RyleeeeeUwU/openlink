@@ -44,11 +44,11 @@ It appears in the headset's library under "Unknown sources". Allow the microphon
 Troubleshooting
 ---------------
 Wi-Fi works but the USB cable does not connect: Windows Firewall treats the cable as a public
-network and may keep the headset out. To let it in:
+network and may keep the headset out. Press "Allow" on OpenLink's Home or Setup page and confirm the
+administrator prompt. Without the button:
 1. Open the Start menu, type "powershell", right-click Windows PowerShell and pick "Run as
    administrator".
-2. Paste this as one line and press Enter (it opens OpenLink's port to the cable and
-   your local network only):
+2. Paste this as one line and press Enter (it opens OpenLink's port to the cable only):
 netsh advfirewall firewall add rule name="OpenLink USB cable" dir=in action=allow protocol=UDP localport=9757 remoteip=fe80::/10 profile=any
 3. Restart the OpenLink app on the headset.
 Without the command line: open "Allow an app through Windows Firewall" from the Start menu,
@@ -60,6 +60,20 @@ Still blocked?
   any that allow.
 - In Windows Security > Firewall & network protection > Public network, untick "Blocks all
   incoming connections".
+
+The headset does not connect and you run a VPN: it can block the headset, even over the cable.
+The app's Home page says when it finds one, with a button to fix it for NordVPN and Mullvad. For
+others, disconnect the VPN and quit its app, or allow local network (LAN) access in its settings.
+
+Your voice sounds slow and deep: Steam Streaming Microphone, which carries it, has to be set to the
+same format for playback and recording, with 2 channels. OpenLink sets both when they are not. If
+its Home page says that it could not, or the microphone was already in use by another app:
+1. Press Win+R and run mmsys.cpl.
+2. On the "Playback" tab, double-click Steam Streaming Microphone, open "Advanced" and pick a
+   2 channel, 16 bit, 48000 Hz format.
+3. Do the same on the "Recording" tab, with exactly the same format: the bit depth matters, too.
+4. Restart the apps that use the microphone.
+If the device is there twice (one is called "2- Steam Streaming Microphone"), set both.
 
 Reporting a problem
 -------------------

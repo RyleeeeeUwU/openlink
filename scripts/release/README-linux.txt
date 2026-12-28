@@ -49,6 +49,10 @@ USB cable mode disconnects often:
 4. Set IPv6 to "Link-Local" and enable "IPv6 is required for this connection".
 5. Right-click the wired connection, disconnect it, then connect it again.
 
+The headset does not connect and you run a VPN: it can block the headset, even over the cable.
+The app's Home page says when it finds one, with a button to fix it for NordVPN and Mullvad. For
+others, disconnect the VPN, or allow local network (LAN) access in its settings.
+
 Reporting a problem
 -------------------
 In the desktop app, press "Gather logs", make the problem happen, then press "Stop

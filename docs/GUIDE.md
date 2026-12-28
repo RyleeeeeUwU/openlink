@@ -29,7 +29,8 @@ cable before it looks on the LAN, in up to two ways:
   has the driver built in; Windows 10 needs the inbox UsbNcm driver bound by hand). Needs a
   Horizon OS version with USB networking for apps (2.4/2.5 and later). Windows treats this link
   as a public network and its firewall keeps the headset out unless `openlink` is allowed there:
-  see [the README](../README.md#windows-firewall-blocks-the-usb-cable) for how.
+  press **Allow** on the Home or Setup page, or see
+  [the README](../README.md#windows-firewall-blocks-the-usb-cable).
 - **ADB** (developer mode, USB debugging allowed), only with "ADB fallback" ticked below "USB
   cable": the desktop app runs `adb reverse` on every connected headset, if it finds `adb`
   (`ADB`, `PATH`, then the Android SDK's `platform-tools`), and whichever way is up first is
@@ -42,6 +43,10 @@ Wi-Fi are ignored.
 - Use a USB 3 cable and port. The USB network link reaches hundreds of Mbit/s on USB 3; through
   ADB, its throughput rather than the cable's sets how high the bitrate can go, and USB 2 tops
   out well below the default 200 Mbit/s either way.
+- A VPN on the PC can block the headset in either mode. While no headset is connected, the Home page
+  says when one is running. For NordVPN and Mullvad it has a button that lets the local network in, or
+  on Windows disconnects NordVPN; OpenLink never does that unasked. Mesh networks such as Tailscale are not reported, nor are VPN
+  connections made with Windows' own settings.
 - After switching between the modes, the headset app needs 15 seconds without its PC before it
   looks for it another way; restarting it is quicker.
 

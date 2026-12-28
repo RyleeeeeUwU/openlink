@@ -5,6 +5,7 @@ use super::theme::{self, strong};
 use super::widgets::{card, copy_button, divider, dot, marker, notice, primary, rich_text, Level, Marker};
 use super::{App, Page};
 use crate::config::ConnectionMode;
+use crate::firewall::Firewall;
 use crate::logcapture::Phase;
 use crate::session::{HeadsetStatus, Status, UsbLink};
 use crate::setup::{self, Checks, Driver, Snapshot};
@@ -38,9 +39,60 @@ impl App {
         if let Some(e) = &st.audio.error {
             notice(ui, Level::Warning, "Headset audio is not working", e, |_| {});
         }
+        microphone_format_notice(ui, st);
+        // What lets a headset connect is not in the way.
+        if st.headset.is_none() {
+            self.firewall_notice(ui, setup);
+            self.vpn_notice(ui, st);
+        }
         if let Some(h) = &st.headset {
             stream_card(ui, st, h);
         }
+    }
+
+    fn firewall_notice(&self, ui: &mut egui::Ui, setup: &Snapshot) {
+        let state = setup.checks.as_ref().map_or(Firewall::Open, |c| c.firewall);
+        if state == Firewall::Open {
+            return;
+        }
+        let mut text = firewall_text(state).to_string();
+        if let Some(Err(e)) = &setup.firewall_outcome {
+            text = format!("{text}\n{e}");
+        }
+        notice(ui, Level::Warning, "Windows Firewall keeps the headset out", &text, |ui| self.firewall_button(ui, state, setup));
+    }
+
+    /// Corrects the firewall's rules, where rules are the problem.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn firewall_button(&self, ui: &mut egui::Ui, state: Firewall, setup: &Snapshot) {
+        #[cfg(windows)]
+        if matches!(state, Firewall::Closed | Firewall::Blocked) {
+            let label = if setup.allowing_firewall { "Allowing…" } else { "Allow" };
+            let r = ui.add_enabled_ui(!setup.allowing_firewall, |ui| primary(ui, label)).inner.on_hover_text(
+                "Adds a firewall rule for OpenLink's port that only lets in the USB cable and your local network, \
+                 and switches off rules that block OpenLink.",
+            );
+            if r.clicked() {
+                self.setup.allow_firewall();
+            }
+        }
+    }
+
+    fn vpn_notice(&self, ui: &mut egui::Ui, st: &Status) {
+        if !st.vpn.in_the_way() {
+            return;
+        }
+        let mut text = crate::vpn::advice(&st.vpn.running);
+        if let Some(e) = &st.vpn.error {
+            text = format!("{text}\nThat did not work: {e}");
+        }
+        notice(ui, Level::Warning, "A VPN may keep the headset from connecting", &text, |ui| {
+            let Some(fix) = &st.vpn.fix else { return };
+            let label = if st.vpn.fixing { "Working…" } else { fix.label };
+            if ui.add_enabled(!st.vpn.fixing, egui::Button::new(label).small()).clicked() {
+                crate::vpn::apply(fix, &self.status);
+            }
+        });
     }
 
     /// The state in one line, and what to do next.
@@ -164,9 +216,15 @@ impl App {
             self.driver_item(ui, st, c, setup);
             divider(ui);
             self.audio_item(ui, c, setup);
+            #[cfg(windows)]
+            {
+                divider(ui);
+                self.firewall_item(ui, c, setup);
+            }
         });
         outcome(ui, "The driver was not installed", &setup.driver_outcome);
         outcome(ui, "The audio devices were not installed", &setup.audio_outcome);
+        outcome(ui, "Windows Firewall was not changed", &setup.firewall_outcome);
         let hint = "The headset app has to come from the same OpenLink release as this one. After updating, \
                     come back here to install the new driver.";
         ui.add(egui::Label::new(RichText::new(hint).small().weak()).wrap());
@@ -254,6 +312,15 @@ impl App {
     }
 
     #[cfg(windows)]
+    fn firewall_item(&self, ui: &mut egui::Ui, c: &Checks, setup: &Snapshot) {
+        let ok = c.firewall == Firewall::Open;
+        let text = if ok { "Lets the headset in." } else { firewall_text(c.firewall) };
+        item(ui, if ok { Item::Ok } else { Item::Problem }, "Windows Firewall", text, |ui| {
+            self.firewall_button(ui, c.firewall, setup);
+        });
+    }
+
+    #[cfg(windows)]
     fn audio_item(&self, ui: &mut egui::Ui, c: &Checks, setup: &Snapshot) {
         use crate::setup::Audio;
         let text = match &c.audio {
@@ -281,6 +348,32 @@ impl App {
     fn audio_item(&self, ui: &mut egui::Ui, _: &Checks, _: &Snapshot) {
         let text = "Nothing to install: OpenLink adds its own speakers and microphone while a headset is connected.";
         item(ui, Item::Ok, "Headset audio", text, |_| {});
+    }
+}
+
+fn firewall_text(state: Firewall) -> &'static str {
+    match state {
+        Firewall::Open => "",
+        Firewall::Closed => {
+            "OpenLink is not allowed on the network the headset uses (the USB cable counts as a public one). \
+             Allowing it asks for administrator rights once."
+        }
+        Firewall::Blocked => {
+            "A firewall rule blocks OpenLink, which Windows adds when its question is closed or declined. Allowing \
+             it asks for administrator rights once."
+        }
+        Firewall::BlocksAll => {
+            "Windows is set to block all incoming connections. To let the headset in, open Windows Security > \
+             Firewall & network protection, pick the network marked as active (Public network for the USB cable) \
+             and untick \"Blocks all incoming connections\"."
+        }
+    }
+}
+
+/// Windows: the virtual microphone's settings distort the headset's voice.
+pub(super) fn microphone_format_notice(ui: &mut egui::Ui, st: &Status) {
+    if let Some(text) = &st.audio.microphone_format {
+        notice(ui, Level::Warning, "Your voice may sound slow and deep", text, |_| {});
     }
 }
 

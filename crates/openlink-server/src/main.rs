@@ -17,7 +17,10 @@
 mod abr;
 mod audio;
 mod config;
+#[cfg(windows)]
+mod elevate;
 mod encoder;
+mod firewall;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod glibc_compat;
 mod gui;
@@ -34,6 +37,7 @@ mod steamvr_gpu;
 mod usb;
 #[cfg(any(target_os = "linux", windows))]
 mod video;
+mod vpn;
 
 use config::Settings;
 use session::{Session, Status};
@@ -45,11 +49,16 @@ fn main() {
     logbuf::init();
 
     let args: Vec<String> = std::env::args().collect();
-    // The GUI's "Install audio devices", run elevated: installs and exits.
+    // What the GUI's buttons run elevated: does its work and exits.
     #[cfg(windows)]
-    if let Some(i) = args.iter().position(|a| a == audio::install::INSTALL_FLAG) {
-        let report = args.get(i + 1).map(std::path::Path::new);
-        std::process::exit(audio::install::install_main(report));
+    for (flag, work) in [
+        (audio::install::INSTALL_FLAG, audio::install::install as fn() -> Result<String, String>),
+        (firewall::ALLOW_FLAG, firewall::allow),
+    ] {
+        if let Some(i) = args.iter().position(|a| a == flag) {
+            let report = args.get(i + 1).map(std::path::Path::new);
+            std::process::exit(elevate::helper_main(report, work));
+        }
     }
     let headless = args.iter().any(|a| a == "--headless");
     #[cfg(any(target_os = "linux", windows))]
@@ -132,6 +141,7 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     steamvr_gpu::start(status.clone());
+    vpn::start(status.clone());
 
     let _audio = session.as_ref().and_then(|s| s.link().ok()).and_then(|link| {
         audio::AudioService::start(link, settings.clone()).map_err(|e| log::error!("cannot start audio: {e}")).ok()

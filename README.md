@@ -123,6 +123,9 @@ connections, bitrate and controller prediction in detail.
   on the headset.
 - **Windows:** the firewall is the usual reason, above all if Wi-Fi works and the cable does not. See
   [Windows Firewall blocks the USB cable](#windows-firewall-blocks-the-usb-cable).
+- **Running a VPN?** It can block the headset, even over the cable. The Home page says when it finds
+  one, with a button to fix it for NordVPN and Mullvad. For others, disconnect the VPN and quit its app,
+  or allow local network (LAN) access in its settings.
 - **Windows 10** may lack the driver for the headset's USB network link. Use the ADB fallback
   below, or Wi-Fi.
 - **Headset in developer mode?** Tick **ADB fallback** on the Connection page. It needs USB
@@ -136,12 +139,15 @@ connections, bitrate and controller prediction in detail.
 <br>
 
 Windows treats the USB cable as a **public** network, so allowing OpenLink on private networks only
-lets Wi-Fi through. Let the headset in with one command:
+lets Wi-Fi through. OpenLink notices: press **Allow** on its Home or Setup page and confirm the
+administrator prompt. It opens OpenLink's port to the cable and your local network only, and switches
+off rules that block OpenLink.
+
+**Without the button**, one command does the same for the cable:
 
 1. Open the Start menu, type `powershell`, right-click **Windows PowerShell** and pick **Run as
    administrator**.
-2. Paste this and press Enter. It opens OpenLink's port to the cable and your local network
-   only, not to the internet:
+2. Paste this and press Enter. It opens OpenLink's port to the cable only:
 
    ```powershell
    netsh advfirewall firewall add rule name="OpenLink USB cable" dir=in action=allow protocol=UDP localport=9757 remoteip=fe80::/10 profile=any
@@ -161,7 +167,8 @@ boxes. If it is not listed, add `openlink.exe` with **Allow another app**.
 - In **Windows Security > Firewall & network protection > Public network**, untick **Blocks all
   incoming connections**.
 
-To undo the command, run `netsh advfirewall firewall delete rule name="OpenLink USB cable"` the same way.
+To undo it, delete the rule in `wf.msc` > **Inbound Rules**: **OpenLink headset** is the button's,
+**OpenLink USB cable** the command's.
 
 </details>
 
@@ -188,7 +195,30 @@ Set the cable's connection to IPv6 only in NetworkManager:
 
 - Pick **Wi-Fi** on the Connection page and save. In USB cable mode, headsets on Wi-Fi are ignored.
 - The PC and the headset have to be on the same network.
+- **Windows:** if the Home page says that Windows Firewall keeps the headset out, press **Allow**.
+- **Running a VPN?** The Home page says when it finds one, with a button to fix it for NordVPN and
+  Mullvad. For others, disconnect the VPN and quit its app, or allow local network (LAN) access in its
+  settings.
 - Just switched modes? Restart the app on the headset, or give it 15 seconds to look again.
+
+</details>
+
+<details>
+<summary><b>Your voice sounds slow and deep (Windows)</b></summary>
+
+<br>
+
+The headset's microphone goes through **Steam Streaming Microphone**, whose playback and recording
+side have to be set to the same format, with 2 channels. OpenLink sets both when they are not. If its
+Home page says that it could not, or the microphone was already in use by another app:
+
+1. Press Win+R and run `mmsys.cpl`.
+2. On the **Playback** tab, double-click **Steam Streaming Microphone**, open **Advanced** and pick a
+   **2 channel, 16 bit, 48000 Hz** format.
+3. Do the same on the **Recording** tab, with exactly the same format: the bit depth matters, too.
+4. Restart the apps that use the microphone.
+
+If the device is there twice (one is called "2- Steam Streaming Microphone"), set both.
 
 </details>
 

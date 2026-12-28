@@ -51,6 +51,7 @@ pub fn run(
     // Kept from one window to the next, so a new one shows what the last one did.
     let mut app = App {
         status,
+        setup: Setup::new(settings.clone()),
         settings,
         draft,
         page: Page::Home,
@@ -58,7 +59,6 @@ pub fn run(
         meters: settings::Meters::default(),
         stats_window: StatsWindow::default(),
         log_capture,
-        setup: Setup::default(),
     };
     show(&mut event_loop, &mut app, &control)?;
     while !control.quitting() && tray.as_ref().is_some_and(Tray::shown) {

@@ -1,5 +1,6 @@
 //! Whether everything OpenLink needs on the PC is installed (SteamVR, the OpenLink driver in it,
-//! the headset's audio devices), and installing what can be installed from here.
+//! the headset's audio devices) and Windows Firewall lets the headset in, and putting right what can
+//! be from here.
 //!
 //! The window shows the result ([`Setup::snapshot`]); the checks read files, list devices and
 //! processes, so they run on a thread of their own, now and then.
@@ -11,6 +12,8 @@
 //! loads one of them, and not necessarily the right one. Installing therefore unregisters every
 //! other copy. It leaves their files alone, as they may be someone's build or archive.
 
+use crate::config::{ConnectionMode, Settings};
+use crate::firewall::Firewall;
 use crate::logcapture;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -84,6 +87,7 @@ pub struct Checks {
     /// Why this app has no driver to install, when it has none.
     pub no_bundle: Option<String>,
     pub audio: Audio,
+    pub firewall: Firewall,
 }
 
 impl Checks {
@@ -93,7 +97,7 @@ impl Checks {
     }
 
     pub fn all_ok(&self) -> bool {
-        self.can_stream() && self.audio == Audio::Ready
+        self.can_stream() && self.audio == Audio::Ready && self.firewall == Firewall::Open
     }
 }
 
@@ -106,8 +110,10 @@ pub struct Snapshot {
     pub checks: Option<Checks>,
     pub installing_driver: bool,
     pub installing_audio: bool,
+    pub allowing_firewall: bool,
     pub driver_outcome: Option<Outcome>,
     pub audio_outcome: Option<Outcome>,
+    pub firewall_outcome: Option<Outcome>,
 }
 
 #[derive(Default)]
@@ -117,10 +123,14 @@ struct State {
     checked: Option<Instant>,
 }
 
-#[derive(Clone, Default)]
-pub struct Setup(Arc<Mutex<State>>);
+#[derive(Clone)]
+pub struct Setup(Arc<Mutex<State>>, Arc<Mutex<Settings>>);
 
 impl Setup {
+    pub fn new(settings: Arc<Mutex<Settings>>) -> Self {
+        Self(Arc::default(), settings)
+    }
+
     /// The latest result; starts a new check when it is due.
     pub fn snapshot(&self) -> Snapshot {
         let (shown, due) = {
@@ -141,15 +151,19 @@ impl Setup {
     pub fn check(&self) {
         {
             let mut st = self.0.lock().unwrap();
-            if st.checking || st.shown.installing_driver || st.shown.installing_audio {
+            if st.checking || st.shown.installing_driver || st.shown.installing_audio || st.shown.allowing_firewall {
                 return;
             }
             st.checking = true;
         }
         let state = self.0.clone();
+        let cable = self.1.lock().unwrap().connection == ConnectionMode::Usb;
         std::thread::spawn(move || {
-            let checks = check_all();
+            let checks = check_all(cable);
             let mut st = state.lock().unwrap();
+            if st.shown.checks.as_ref().map_or(Firewall::Open, |c| c.firewall) != checks.firewall {
+                log::info!("firewall: {:?} for a headset {}", checks.firewall, if cable { "on the USB cable" } else { "on Wi-Fi" });
+            }
             st.shown.checks = Some(checks);
             st.checked = Some(Instant::now());
             st.checking = false;
@@ -195,7 +209,7 @@ impl Setup {
         }
         let this = self.clone();
         std::thread::spawn(move || {
-            let outcome = crate::audio::install::install_elevated();
+            let outcome = crate::elevate::run(crate::audio::install::INSTALL_FLAG);
             // The helper is another process, whose own log lines are not in our log file.
             match &outcome {
                 Ok(t) => log::info!("audio devices: {t}"),
@@ -209,9 +223,36 @@ impl Setup {
             this.check();
         });
     }
+
+    /// Windows: lets the headset through Windows Firewall (asks for administrator rights).
+    #[cfg(windows)]
+    pub fn allow_firewall(&self) {
+        {
+            let mut st = self.0.lock().unwrap();
+            if st.shown.allowing_firewall {
+                return;
+            }
+            st.shown.allowing_firewall = true;
+            st.shown.firewall_outcome = None;
+        }
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let outcome = crate::elevate::run(crate::firewall::ALLOW_FLAG);
+            match &outcome {
+                Ok(t) => log::info!("firewall: {t}"),
+                Err(e) => log::error!("firewall: {e}"),
+            }
+            {
+                let mut st = this.0.lock().unwrap();
+                st.shown.firewall_outcome = Some(outcome);
+                st.shown.allowing_firewall = false;
+            }
+            this.check();
+        });
+    }
 }
 
-fn check_all() -> Checks {
+fn check_all(#[cfg_attr(not(windows), allow(unused_variables))] cable: bool) -> Checks {
     let registry = Registry::load();
     let steamvr = find_steamvr(&registry);
     let bundle = find_bundle();
@@ -228,6 +269,10 @@ fn check_all() -> Checks {
         driver,
         no_bundle: bundle.err(),
         audio: check_audio(),
+        #[cfg(windows)]
+        firewall: crate::firewall::check(cable),
+        #[cfg(not(windows))]
+        firewall: Firewall::Open,
     }
 }
 

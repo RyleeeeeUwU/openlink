@@ -362,17 +362,19 @@ fn unhex(s: &str) -> String {
 }
 
 /// A network adapter as the IP Helper lists it.
-struct IpAdapter {
+pub(crate) struct IpAdapter {
     /// `{GUID}`.
     id: String,
-    friendly_name: String,
-    description: String,
+    pub(crate) friendly_name: String,
+    pub(crate) description: String,
+    /// `IF_TYPE_…`.
+    pub(crate) if_type: u32,
     wireless: bool,
-    up: bool,
+    pub(crate) up: bool,
     ipv4: Option<Subnet>,
 }
 
-fn ip_adapters() -> Vec<IpAdapter> {
+pub(crate) fn ip_adapters() -> Vec<IpAdapter> {
     use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
@@ -420,6 +422,7 @@ fn ip_adapters() -> Vec<IpAdapter> {
                 id: a.AdapterName.to_string().unwrap_or_default(),
                 friendly_name: a.FriendlyName.to_string().unwrap_or_default(),
                 description: a.Description.to_string().unwrap_or_default(),
+                if_type: a.IfType,
                 wireless: a.IfType == IF_TYPE_IEEE80211,
                 up: a.OperStatus == IfOperStatusUp,
                 ipv4,

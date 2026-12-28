@@ -269,6 +269,7 @@ impl App {
 
     pub(super) fn audio_page(&mut self, ui: &mut egui::Ui, st: &Status) {
         self.meters.update(st.audio.levels.take());
+        super::pages::microphone_format_notice(ui, st);
         let d = &mut self.draft;
         card(ui, |ui| {
             setting(ui, "Headset speakers", "Hear the PC's sound in the headset.", crate::audio::SPEAKERS_HINT, |ui| {

@@ -17,7 +17,7 @@
 //! WASAPI converts formats and rates (`AUTOCONVERTPCM`); we always see 48 kHz s16, as with
 //! PipeWire, and the rest is [`super::Bridge`].
 
-use super::{Bridge, Wanted};
+use super::{Bridge, DeviceFormat, Wanted};
 use openlink_protocol::audio::{MIC_CHANNELS, SAMPLE_RATE, SPEAKER_CHANNELS};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -30,10 +30,11 @@ use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
     MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
-    WAVE_FORMAT_PCM,
+    PKEY_AudioEngine_DeviceFormat, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ};
+use windows::Win32::System::Variant::VT_BLOB;
 
 /// How often the devices are checked against what the session wants (and the default output).
 const POLL: Duration = Duration::from_millis(200);
@@ -47,6 +48,8 @@ const MIC_FILL: Duration = Duration::from_millis(20);
 /// A failed attempt to open the devices is retried this often, so devices installed or
 /// enabled meanwhile are picked up.
 const RETRY: Duration = Duration::from_secs(5);
+/// How often the formats the virtual microphone is set to are checked.
+const FORMAT_CHECK: Duration = Duration::from_secs(3);
 /// How often the microphone buffer's counters are logged while it plays.
 const MIC_LOG: Duration = Duration::from_secs(10);
 
@@ -290,11 +293,42 @@ pub fn run(bridge: &Arc<Bridge>, stop: &Arc<AtomicBool>) -> Result<(), String> {
     let mut timer = FineTimer(false);
     let mut last_poll: Option<Instant> = None;
     let mut mic_log = (Instant::now(), bridge.mic_stats().0);
+    let mut format_checked: Option<Instant> = None;
+    let mut formats: Option<MicrophoneFormats> = None;
     while !stop.load(Ordering::Acquire) {
         if last_poll.is_none_or(|t| t.elapsed() >= POLL) {
             last_poll = Some(Instant::now());
             update(bridge, &enumerator, &mut devices);
             timer.set(devices.speakers.is_some() || devices.microphone.is_some());
+            if format_checked.is_none_or(|t| t.elapsed() >= FORMAT_CHECK) {
+                format_checked = Some(Instant::now());
+                let mut now = microphone_formats(bridge, &enumerator);
+                if now != formats {
+                    let mut problem = None;
+                    if let Some(f) = &now {
+                        f.log();
+                        problem = f.problem();
+                    }
+                    if problem.is_some() {
+                        log::warn!("audio: these formats can make the headset's voice slow and deep: changing them");
+                        // The change invalidates open streams; the next poll opens ours again.
+                        devices.microphone = None;
+                        last_poll = None;
+                        match fix_microphone_formats(bridge, &enumerator) {
+                            Ok(()) => {
+                                now = microphone_formats(bridge, &enumerator);
+                                problem = now.as_ref().and_then(MicrophoneFormats::problem);
+                                if let Some(f) = &now {
+                                    f.log();
+                                }
+                            }
+                            Err(e) => log::error!("audio: cannot change them: {e}"),
+                        }
+                    }
+                    bridge.set_microphone_format(problem);
+                    formats = now;
+                }
+            }
             if mic_log.0.elapsed() >= MIC_LOG {
                 // Counted since the last line, so a choppy microphone shows which it is:
                 // packets lost on the way, or arriving too unevenly for the buffer.
@@ -389,6 +423,78 @@ fn microphone_output(enumerator: &IMMDeviceEnumerator, setting: &str) -> WinResu
         }
     }
     find_device(enumerator, eRender, install::MICROPHONE.name)
+}
+
+/// What Steam Streaming Microphone's two ends are set to.
+#[derive(Debug, PartialEq, Eq)]
+struct MicrophoneFormats {
+    /// Its name without the end's own: "2- Steam Streaming Microphone" for a second copy.
+    device: String,
+    output: DeviceFormat,
+    input: DeviceFormat,
+}
+
+impl MicrophoneFormats {
+    /// Always logged: a tester's distorted voice could not be explained from logs without it.
+    fn log(&self) {
+        log::info!("audio: \"{}\" is set to {} for playback, {} for recording", self.device, self.output, self.input);
+    }
+
+    fn problem(&self) -> Option<String> {
+        super::microphone_format_problem(&self.device, self.output, self.input)
+    }
+}
+
+/// The two ends of the virtual microphone the headset's voice goes through, output first, and its
+/// name, if it is Steam's (another virtual cable does its own conversion).
+fn steam_microphone(bridge: &Bridge, enumerator: &IMMDeviceEnumerator) -> Option<(IMMDevice, IMMDevice, String)> {
+    if !bridge.microphone_enabled() {
+        return None;
+    }
+    let (output, name) = microphone_output(enumerator, &bridge.microphone_device()).ok()??;
+    if !name.contains(install::MICROPHONE.name) {
+        return None;
+    }
+    // Both ends are named "<kind, in the user's language> (<device>)". A PC can have the device
+    // twice: only the input that belongs to our output matters.
+    let device = &name[name.find('(')?..];
+    let (input, _) = find_device(enumerator, eCapture, device).ok()??;
+    Some((output, input, device.trim_matches(['(', ')']).to_string()))
+}
+
+/// What they are set to. Read without a headset, too, so that a problem is fixed before anyone hears
+/// it.
+fn microphone_formats(bridge: &Bridge, enumerator: &IMMDeviceEnumerator) -> Option<MicrophoneFormats> {
+    let (output, input, device) = steam_microphone(bridge, enumerator)?;
+    Some(MicrophoneFormats { device, output: device_format(&output)?, input: device_format(&input)? })
+}
+
+/// Sets both ends to 2 channels, 16 bit, 48000 Hz, which cured a tester's voice.
+fn fix_microphone_formats(bridge: &Bridge, enumerator: &IMMDeviceEnumerator) -> WinResult<()> {
+    let Some((output, input, _)) = steam_microphone(bridge, enumerator) else { return Ok(()) };
+    for end in [output, input] {
+        super::policy::set_stereo_format(&device_id(&end)?, SAMPLE_RATE, 16)?;
+    }
+    Ok(())
+}
+
+/// The format a device is set to in the Sound settings. (`GetMixFormat` would not do: it is always
+/// 32-bit float.)
+fn device_format(device: &IMMDevice) -> Option<DeviceFormat> {
+    // SAFETY: a plain property read. The union's `blob` is valid for VT_BLOB, and the format in it is
+    // read, unaligned, only if it is all there; `value` frees it when dropped.
+    unsafe {
+        let value = device.OpenPropertyStore(STGM_READ).ok()?.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
+        if value.vt() != VT_BLOB {
+            return None;
+        }
+        let blob = value.Anonymous.Anonymous.Anonymous.blob;
+        if blob.pBlobData.is_null() || (blob.cbSize as usize) < size_of::<WAVEFORMATEX>() {
+            return None;
+        }
+        let f = blob.pBlobData.cast::<WAVEFORMATEX>().read_unaligned();
+        Some(DeviceFormat { channels: f.nChannels, rate: f.nSamplesPerSec, bits: f.wBitsPerSample })
+    }
 }
 
 /// For the GUI: the headset audio devices ([`install`]) that are missing, by name; empty when

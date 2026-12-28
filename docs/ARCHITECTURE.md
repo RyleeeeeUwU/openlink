@@ -655,7 +655,7 @@ burst, or a reader that paused) is dropped in one go.
 
 | Side | Linux | Windows | Quest |
 |---|---|---|---|
-| Devices | PipeWire streams with `media.class` `Audio/Sink` and `Audio/Source` ("OpenLink"), created while a headset is connected | User mode cannot create endpoints, so Steam's signed virtual drivers are used: the GUI creates their root devices (`audio/install.rs`, elevated) from the driver store or, where Steam never staged its drivers there, from the signed copies its service unpacks to `Common Files\Steam\drivers`. WASAPI loopback-captures the default output device (followed when it changes), and the microphone is rendered into "Steam Streaming Microphone" (or a device named in the settings). The SteamVR driver names "Steam Streaming Speakers" and Steam Streaming Microphone's input as the HMD's audio devices (`Prop_Audio_Default*DeviceId_String`), so SteamVR makes them the defaults while it runs. Steam Streaming Microphone's input defaults to +30 dB, which hard-clipped the headset's voice; the server holds it at 0 dB or below | n/a |
+| Devices | PipeWire streams with `media.class` `Audio/Sink` and `Audio/Source` ("OpenLink"), created while a headset is connected | User mode cannot create endpoints, so Steam's signed virtual drivers are used: the GUI creates their root devices (`audio/install.rs`, elevated) from the driver store or, where Steam never staged its drivers there, from the signed copies its service unpacks to `Common Files\Steam\drivers`. WASAPI loopback-captures the default output device (followed when it changes), and the microphone is rendered into "Steam Streaming Microphone" (or a device named in the settings). The SteamVR driver names "Steam Streaming Speakers" and Steam Streaming Microphone's input as the HMD's audio devices (`Prop_Audio_Default*DeviceId_String`), so SteamVR makes them the defaults while it runs. Steam Streaming Microphone's input defaults to +30 dB, which hard-clipped the headset's voice; the server holds it at 0 dB or below. It does not seem to convert between its two ends' formats either: with its output at 32 bit and its input at 16 bit, or the input at one channel, a voice comes out slow and deep, so the server reads both ends' formats, logs them and sets both to 2 channels, 16 bit, 48000 Hz when they differ or have one channel (`audio/policy.rs`: Windows has no documented way, so this is the Sound settings' own IPolicyConfig interface), and warns where that fails | n/a |
 | I/O | process callbacks feed `audio::Bridge` | a 2 ms polling loop (with `timeBeginPeriod(1)` while streaming) feeds the same `Bridge`; WASAPI converts to 48 kHz s16 | AAudio low-latency streams; mic with the voice-communication preset (echo cancellation) |
 
 The devices follow the headset: they appear when it connects and the server's settings enable
@@ -693,6 +693,20 @@ client ──IPv6 link-local UDP 9757 (NCM)── PC relay ──UDP loopback─
   joins `ff02::1` on every connected IPv6 interface every 2 s, which picks up the headset's
   adapter when it appears. It does not tell a USB adapter from another link-local network, so
   "wired only" rests on the headset app using IPv6 only on the cable.
+
+**VPNs** can drop the headset's discovery on the LAN and possibly on the cable, with filters that do
+not show among Windows Firewall's rules, and the server cannot tell a dropped datagram from one
+never sent. `server/src/vpn.rs` therefore looks for a VPN's network adapter (a tunnel, or a known
+name) every 5 s, and the Home page warns of it while no headset is connected. NordVPN and Mullvad
+have command-line tools that can let the local network in or disconnect; these run only when the
+user presses the button, since the VPN may be protecting them and is only a suspect.
+
+**Windows Firewall** (`server/src/firewall.rs`) can be read without special rights, so the setup check
+tells whether its rules let in a headset on the cable (a public network to Windows) or on the network
+in use. The "Allow" button adds one rule (this executable, UDP 9757, from the local subnet and
+link-local addresses) and switches off rules blocking OpenLink. That needs administrator rights, so
+it runs in a second, elevated copy of the executable (`elevate.rs`), as installing the audio devices
+does. "Block all incoming connections" is left to the user.
 
 **ADB, developer mode.** ADB forwards TCP only (`adb reverse`), so the datagrams are tunnelled
 through TCP (`protocol::usb`):

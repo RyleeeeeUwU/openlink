@@ -637,12 +637,12 @@ fn status_snapshot(status: &Mutex<Status>) -> String {
     let stats = st.stats.lock().unwrap();
     let mut t = format!("==== {}\n", crate::logbuf::local_date_time());
     t.push_str(&format!(
-        "driver_connected: {}\nlast_error: {:?}\nsteamvr_gpu: {:?}\nusb: {:?} {:?}\nhotspot: {:?}\n",
-        st.driver_connected, st.last_error, st.steamvr_gpu, st.usb, st.usb_link, st.hotspot
+        "driver_connected: {}\nlast_error: {:?}\nsteamvr_gpu: {:?}\nvpns: {:?}\nusb: {:?} {:?}\nhotspot: {:?}\n",
+        st.driver_connected, st.last_error, st.steamvr_gpu, st.vpn.running, st.usb, st.usb_link, st.hotspot
     ));
     t.push_str(&format!(
-        "audio: speakers {} microphone {} error {:?}\n",
-        st.audio.speakers, st.audio.microphone, st.audio.error
+        "audio: speakers {} microphone {} error {:?} microphone format {:?}\n",
+        st.audio.speakers, st.audio.microphone, st.audio.error, st.audio.microphone_format
     ));
     t.push_str(&format!("headset: {:?}\n", st.headset));
     t.push_str(&format!("gpu: {:?}\n", stats.gpu));

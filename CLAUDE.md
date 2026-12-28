@@ -150,6 +150,11 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   `openlink --install-audio-devices` run elevated); the server loopback-captures the default
   output and plays the mic into Steam Streaming Microphone, and the driver (`driver/src/audio.rs`)
   names both as the HMD's audio devices so SteamVR switches Windows to them.
+  Its two ends must have the same format or voices come out deep; the server sets them
+  (`audio/policy.rs`, undocumented IPolicyConfig).
+- **What blocks the headset**: `firewall.rs` reads Windows Firewall's rules and corrects them on a
+  click (`openlink --allow-firewall`, elevated through `elevate.rs`); `vpn.rs` notices VPNs and runs
+  NordVPN's or Mullvad's own command on a click, never unasked.
 - UDP sockets are bound with `protocol::net::bind_udp`: on Windows it disables
   `SIO_UDP_CONNRESET`, without which a send to a not-yet-running peer fails the next receive.
   Quest uses AAudio (`quest/src/audio.rs`) and requests `RECORD_AUDIO` via JNI.

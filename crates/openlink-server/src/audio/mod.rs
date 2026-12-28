@@ -22,6 +22,8 @@ pub mod install;
 #[cfg(target_os = "linux")]
 mod pipewire;
 #[cfg(windows)]
+mod policy;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
@@ -52,6 +54,44 @@ pub const MICROPHONE_HINT: &str = if cfg!(windows) {
 } else {
     "Adds an \"OpenLink\" input device carrying the headset's microphone"
 };
+
+/// The format an audio device is set to (Windows: the Advanced tab of its properties).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceFormat {
+    pub channels: u16,
+    pub rate: u32,
+    pub bits: u16,
+}
+
+impl std::fmt::Display for DeviceFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} channel, {} bit, {} Hz", self.channels, self.bits, self.rate)
+    }
+}
+
+/// Windows: what to tell the user when the two ends of Steam Streaming Microphone, the output we
+/// play the headset's voice into and the input applications record it from, are set to formats
+/// that distort it. `device` is its name, the same on both ends.
+///
+/// The device joins its ends like a cable but seems to hand the bytes over as they are, without
+/// converting between their formats. A tester's voice came out slow and deep with the output at
+/// 32 bit and the input at 16 bit: twice the bytes for each frame, so read at half the speed. One
+/// channel on the input does the same (others who stream a microphone through it found that), so
+/// anything that differs is a problem. The backend corrects it by itself, so this is only seen when
+/// it could not.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn microphone_format_problem(device: &str, output: DeviceFormat, input: DeviceFormat) -> Option<String> {
+    if output == input && input.channels != 1 {
+        return None;
+    }
+    Some(format!(
+        "\"{device}\" is set to {output} for playback and {input} for recording, which can make your voice sound \
+         slow and deep. OpenLink could not change that itself. Press Win+R and run `mmsys.cpl`. On both the Playback and the Recording tab, double-click \
+         that device and pick the same 2 channel, 16 bit, 48000 Hz format on its Advanced tab. Then restart the apps that \
+         use the microphone."
+    ))
+}
 
 /// Which devices should exist right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -119,6 +159,18 @@ impl Bridge {
         self.link.mic().lock().unwrap().reset();
     }
 
+    /// Windows: whether the headset's microphone is to be streamed at all.
+    #[cfg(windows)]
+    pub fn microphone_enabled(&self) -> bool {
+        self.settings.lock().unwrap().microphone
+    }
+
+    /// Windows: what [`microphone_format_problem`] found.
+    #[cfg(windows)]
+    pub fn set_microphone_format(&self, problem: Option<String>) {
+        self.link.status().lock().unwrap().audio.microphone_format = problem;
+    }
+
     pub fn set_status(&self, wanted: Wanted, error: Option<String>) {
         let mut st = self.link.status().lock().unwrap();
         st.audio.speakers = wanted.speakers;
@@ -169,5 +221,22 @@ fn run(bridge: &Arc<Bridge>, stop: &Arc<AtomicBool>) -> Result<(), String> {
     {
         let _ = (bridge, stop);
         Err("audio is not supported on this platform yet".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_formats_that_distort_the_voice() {
+        let format = |channels, rate, bits| DeviceFormat { channels, rate, bits };
+        let problem = |output, input| microphone_format_problem("Steam Streaming Microphone", output, input);
+        assert_eq!(problem(format(2, 48_000, 16), format(2, 48_000, 16)), None);
+        assert!(problem(format(2, 48_000, 32), format(2, 48_000, 16)).is_some(), "a tester's");
+        assert!(problem(format(2, 48_000, 16), format(1, 48_000, 16)).is_some());
+        assert!(problem(format(1, 48_000, 16), format(1, 48_000, 16)).is_some());
+        let text = problem(format(2, 96_000, 24), format(2, 48_000, 24)).unwrap();
+        assert!(text.contains("2 channel, 24 bit, 96000 Hz for playback"), "{text}");
     }
 }
