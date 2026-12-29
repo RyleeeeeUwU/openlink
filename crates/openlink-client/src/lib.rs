@@ -14,6 +14,7 @@
 //! The microphone goes the other way through [`Client::microphone`], from whatever thread the
 //! platform records on.
 
+pub mod head;
 pub mod pacing;
 pub mod status;
 

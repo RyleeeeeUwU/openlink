@@ -72,6 +72,8 @@ pub enum Audio {
     Ready,
     /// Windows: these of Steam's virtual devices are not installed, or disabled.
     Missing(Vec<&'static str>),
+    /// Windows: these are installed more than once, and only one copy of each carries sound.
+    Duplicated(Vec<&'static str>),
     /// They are there but do not work, or cannot be checked.
     Failed(String),
 }
@@ -213,7 +215,7 @@ impl Setup {
             // The helper is another process, whose own log lines are not in our log file.
             match &outcome {
                 Ok(t) => log::info!("audio devices: {t}"),
-                Err(e) => log::error!("the audio devices were not installed: {e}"),
+                Err(e) => log::error!("the audio devices were not set up: {e}"),
             }
             {
                 let mut st = this.0.lock().unwrap();
@@ -279,8 +281,12 @@ fn check_all(#[cfg_attr(not(windows), allow(unused_variables))] cable: bool) -> 
 #[cfg(windows)]
 fn check_audio() -> Audio {
     match crate::audio::check_devices() {
-        Ok(missing) if missing.is_empty() => Audio::Ready,
-        Ok(missing) => Audio::Missing(missing),
+        Ok(missing) if !missing.is_empty() => Audio::Missing(missing),
+        Ok(_) => match crate::audio::install::duplicated() {
+            Ok(twice) if twice.is_empty() => Audio::Ready,
+            Ok(twice) => Audio::Duplicated(twice),
+            Err(e) => Audio::Failed(e),
+        },
         Err(e) => Audio::Failed(e),
     }
 }

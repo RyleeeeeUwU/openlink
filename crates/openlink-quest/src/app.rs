@@ -245,6 +245,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             last_present_ns = None;
             taken_over = false;
             shown_from = client.clone();
+            crate::tracking::HEAD_TIMING.lock().unwrap().forget_samples();
         }
         // Measure the display's real period (display times span whole periods, even across
         // skipped frames) and pace SteamVR to it.
@@ -434,8 +435,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let info = picture.info;
         if last_present_ns != Some(info.present_ns) {
             last_present_ns = Some(info.present_ns);
+            let seen_ns = monotonic_ns(&instance, state.predicted_display_time);
+            stats.head_age_ms.extend(
+                crate::tracking::HEAD_TIMING.lock().unwrap().seen(&info.render_pose, seen_ns).map(|ns| ns as f32 * 1e-6),
+            );
             if let Ok((loc, vel)) = head.relate(&play, state.predicted_display_time) {
-                stats.pose_error(&info.render_pose, &loc.pose, &vel.angular_velocity);
+                stats.pose_error(&info.render_pose, &loc.pose, &vel);
             }
             if let Some(c) = &client {
                 c.reporter.displayed(
@@ -443,7 +448,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     picture.received_ns,
                     picture.queued_ns,
                     picture.decoded_ns,
-                    monotonic_ns(&instance, state.predicted_display_time),
+                    seen_ns,
                 );
             }
         }
@@ -756,8 +761,12 @@ struct Stats {
     /// head pose when it is displayed (what reprojection has to make up).
     errors: Vec<(f32, f32)>,
     /// Per new picture with the head turning: how far ahead (ms, + = too far) of the actual
-    /// head pose the render pose was, along the motion. Calibrates SteamVR's prediction.
+    /// head pose the render pose was, along the motion.
     lead_ms: Vec<f32>,
+    /// The same for the head's position, per new picture with the head moving.
+    move_lead_ms: Vec<f32>,
+    /// Per new picture that could be matched to its head sample: that sample's age.
+    head_age_ms: Vec<f32>,
     /// Per shown picture: ms between decode finishing and the render loop picking it up.
     slack_ms: Vec<f32>,
     /// The last correction of SteamVR's phase.
@@ -793,6 +802,8 @@ impl Default for Stats {
             new_pictures: 0,
             errors: Vec::new(),
             lead_ms: Vec::new(),
+            move_lead_ms: Vec::new(),
+            head_age_ms: Vec::new(),
             slack_ms: Vec::new(),
             phase: None,
             period_ms: 11.1,
@@ -804,7 +815,7 @@ impl Default for Stats {
 }
 
 impl Stats {
-    fn pose_error(&mut self, rendered: &Pose, actual: &xr::Posef, omega: &xr::Vector3f) {
+    fn pose_error(&mut self, rendered: &Pose, actual: &xr::Posef, velocity: &xr::SpaceVelocity) {
         let a = Quat::from_array(rendered.orientation);
         let o = actual.orientation;
         let b = Quat::from_xyzw(o.x, o.y, o.z, o.w);
@@ -812,16 +823,20 @@ impl Stats {
         // World-frame rotation from the actual pose to the rendered one, as a rotation vector.
         let (axis, angle) = (a * b.inverse()).normalize().to_axis_angle();
         let angle = if angle > std::f32::consts::PI { angle - std::f32::consts::TAU } else { angle };
-        let w = Vec3::new(omega.x, omega.y, omega.z);
+        let vec3 = |v: xr::Vector3f| Vec3::new(v.x, v.y, v.z);
+        let w = vec3(velocity.angular_velocity);
         if w.length() > 30f32.to_radians() {
             self.lead_ms.push((axis * angle).dot(w) / w.length_squared() * 1e3);
         }
-        let p = actual.position;
-        let mm = (Vec3::from_array(rendered.position) - Vec3::new(p.x, p.y, p.z)).length() * 1e3;
-        self.errors.push((degrees, mm));
+        let ahead = Vec3::from_array(rendered.position) - vec3(actual.position);
+        let v = vec3(velocity.linear_velocity);
+        if v.length() > 0.2 {
+            self.move_lead_ms.push(ahead.dot(v) / v.length_squared() * 1e3);
+        }
+        self.errors.push((degrees, ahead.length() * 1e3));
     }
 
-    /// Every few seconds: logs, and adjusts the head prediction.
+    /// Logs every few seconds.
     fn report(&mut self, client: Option<&Connected>) {
         let elapsed = self.since.elapsed().as_secs_f32();
         if elapsed < 5.0 {
@@ -879,24 +894,29 @@ impl Stats {
                 q(0.95)
             );
         }
-        if self.lead_ms.len() >= 20 {
-            let mut v = std::mem::take(&mut self.lead_ms);
+        // How the prediction went (+ = too far). Turning is meant to come 8 ms short.
+        for (what, lead) in [("turning", &mut self.lead_ms), ("moving", &mut self.move_lead_ms)] {
+            if lead.len() >= 20 {
+                lead.sort_by(f32::total_cmp);
+                log::info!(
+                    "head prediction lead over {} {what} frames: {:.1} ms median (p10 {:.1}, p90 {:.1}); + = predicts too far",
+                    lead.len(),
+                    lead[lead.len() / 2],
+                    lead[lead.len() / 10],
+                    lead[lead.len() * 9 / 10]
+                );
+            }
+        }
+        if !self.head_age_ms.is_empty() {
+            let v = &mut self.head_age_ms;
             v.sort_by(f32::total_cmp);
-            let median = v[v.len() / 2];
-            // Close the loop on a slight under-prediction: falling short is corrected by the
-            // display's reprojection, overshooting magnifies every small head movement.
-            const TARGET_LEAD_MS: f32 = -8.0;
-            let old = crate::tracking::HEAD_HORIZON_US.load(std::sync::atomic::Ordering::Relaxed);
-            let new = (old as f32 - (median - TARGET_LEAD_MS) * 1000.0 * 0.5).clamp(0.0, 100_000.0) as i32;
-            crate::tracking::HEAD_HORIZON_US.store(new, std::sync::atomic::Ordering::Relaxed);
             log::info!(
-                "head prediction lead over {} turning frames: {:.1} ms median (p10 {:.1}, p90 {:.1}); + = predicts too far; horizon {:.1} -> {:.1} ms",
-                v.len(),
-                median,
+                "head samples seen after {:.1} ms median (p10 {:.1}, p90 {:.1}, {} pictures); predicting {:.1} ms",
+                v[v.len() / 2],
                 v[v.len() / 10],
                 v[v.len() * 9 / 10],
-                old as f32 / 1000.0,
-                new as f32 / 1000.0
+                v.len(),
+                crate::tracking::HEAD_TIMING.lock().unwrap().age_ns() as f32 * 1e-6
             );
         }
         if let Some(c) = client {

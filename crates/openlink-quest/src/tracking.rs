@@ -1,24 +1,26 @@
 //! OpenXR-backed [`TrackingSource`]: head and controllers sampled **at** the given time (no
 //! prediction), plus controller input and haptics.
 
-use openlink_client::TrackingSource;
+use openlink_client::{head::HeadTiming, TrackingSource};
 use crate::play_space::{self, PlayOrigin};
 use openlink_protocol::{
     buttons, Batteries, ControllerInput, ControllerModel, ControllerState, HapticPulse, HeadsetInfo, Motion, MotionFlags,
     PlayArea, Pose, TrackingSample,
 };
 use openxr as xr;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const HANDS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
 
-/// How far ahead (microseconds) the head is sampled: SteamVR does not predict the head (the
-/// driver hands it over without velocity), so the headset's runtime predicts it to when the
-/// frame rendered from it will be on screen. Tuned continuously by the render loop from the
-/// measured prediction lead.
-pub static HEAD_HORIZON_US: AtomicI32 = AtomicI32::new(40_000);
+/// How far ahead the head is sampled: SteamVR does not predict the head (the driver hands it
+/// over practically without velocity), so the headset's runtime predicts it to when the frame
+/// rendered from it will be on screen. The render loop tells it which pictures were shown.
+pub static HEAD_TIMING: Mutex<HeadTiming> = Mutex::new(HeadTiming::new());
+
+/// The head's orientation is predicted this much less far. Falling short is corrected by the
+/// display's reprojection; overshooting magnifies every small head movement.
+const TURN_SHORT_NS: i64 = 8_000_000;
 
 /// The action set; created before the session's action sets are attached.
 pub struct Actions {
@@ -203,6 +205,7 @@ impl XrTracking {
                 self.play_area = None;
                 // The last head pose is in the old space.
                 self.last_hmd = None;
+                HEAD_TIMING.lock().unwrap().forget_samples();
             }
             Err(err) => log::warn!("cannot rebuild the play space: {err}"),
         }
@@ -248,17 +251,20 @@ impl TrackingSource for XrTracking {
         let t = self.xr_time(time_ns);
         // Fails harmlessly (not focused) while the app is in the background.
         let _ = self.session.sync_actions(&[xr::ActiveActionSet::new(&self.actions.set)]);
-        let horizon_ns = HEAD_HORIZON_US.load(Ordering::Relaxed) as i64 * 1000;
-        // Orientation is predicted the whole way; the display's reprojection absorbs what is
-        // left. Position only a little: extrapolated head translation turns every small
-        // movement into swimming parallax, which reprojection cannot undo.
-        let mut hmd = relate(&self.view, &self.play, self.xr_time(time_ns + horizon_ns));
-        let near = relate(&self.view, &self.play, self.xr_time(time_ns + horizon_ns / 4));
-        if near.flags.is_valid() {
-            hmd.pose.position = near.pose.position;
+        let seen_ns = time_ns + HEAD_TIMING.lock().unwrap().age_ns();
+        // Position is predicted all the way to the display: without depth the display's
+        // reprojection only turns the picture, so what is missing here is seen as the floor and
+        // everything near moving along with the head. (It used to be predicted a quarter as far,
+        // against swimming seen while pictures were still labelled with the wrong frame's pose.
+        // That left 5-13 mm in ordinary play and 30 in quick moves.)
+        let mut hmd = relate(&self.view, &self.play, self.xr_time(seen_ns - TURN_SHORT_NS));
+        let there = relate(&self.view, &self.play, self.xr_time(seen_ns));
+        if there.flags.is_valid() {
+            hmd.pose.position = there.pose.position;
         }
         if hmd.flags.is_valid() {
             self.last_hmd = Some(hmd);
+            HEAD_TIMING.lock().unwrap().sent(time_ns, hmd.pose);
         } else if let Some(last) = self.last_hmd {
             self.lost_hmd.0 += 1;
             let (count, since) = &mut self.lost_hmd;

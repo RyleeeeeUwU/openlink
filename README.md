@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/app-video.png" alt="The desktop app's Video page: refresh rate, motion smoothing, resolution, foveated encoding and bitrate" width="720">
+  <img src="docs/images/app-video.png" alt="The desktop app's Video page: refresh rate, motion smoothing, resolution, foveated encoding, sharpening and bitrate" width="720">
 </p>
 
 ## Features
@@ -34,7 +34,10 @@
 - **Feels like Oculus Link.** Controller prediction is a 1 to 1 replica of Link's. Perfect for
   Beat Saber players!
 - **A real SteamVR headset.** Games, the dashboard and overlays behave as on a native one.
-- **Fast.** Zero-copy hardware encoding on AMD and NVIDIA.
+- **Fast.** Zero-copy hardware encoding on AMD and NVIDIA. From the game handing over a frame to the
+  headset showing it takes 27 ms over USB, or 30 ms over Wi-Fi 6 (Quest 3 at 90 Hz, Windows,
+  RX 6800, 160 Mbit/s).
+- **Sharp.** The headset sharpens the picture itself, at no cost to the PC or the stream.
 - **Windows and Linux.** Both are equal targets.
 - **Cable or Wi-Fi.** USB streaming without ADB, or 5 and 6 GHz Wi-Fi with adaptive bitrate and
   error correction.
@@ -103,7 +106,7 @@ Intel GPUs are not tested yet.
 3. Start SteamVR from Steam, then a game.
 
 For Wi-Fi, pick it on the **Connection** page and save. The [guide](docs/GUIDE.md) covers
-connections, bitrate and controller prediction in detail.
+resolution, sharpening, connections, bitrate and controller prediction in detail.
 
 <table>
   <tr>
@@ -222,7 +225,8 @@ Home page says that it could not, or the microphone was already in use by anothe
 3. Do the same on the **Recording** tab, with exactly the same format: the bit depth matters, too.
 4. Restart the apps that use the microphone.
 
-If the device is there twice (one is called "2- Steam Streaming Microphone"), set both.
+If the device is there twice (one is called "2- Steam Streaming Microphone"), close SteamVR and press
+**Remove duplicates** on OpenLink's Setup page first.
 
 </details>
 
@@ -244,9 +248,15 @@ If the device is there twice (one is called "2- Steam Streaming Microphone"), se
 
 <br>
 
-The desktop app, the SteamVR driver and the headset app must come from the same release. Close
-SteamVR, install the driver again on the Setup page, and reinstall the APK. Moving the folder also
-means installing the driver again.
+The desktop app, the SteamVR driver and the headset app must come from the same release: 0.3.1 does
+not work with the driver or the headset app of 0.3.0. To update all three:
+
+1. Quit OpenLink from its tray icon and close SteamVR.
+2. Unpack the new release where it can stay, start OpenLink from there and install the driver again
+   on the **Setup** page.
+3. Install the new APK on the headset, over the old one.
+
+Moving the folder also means installing the driver again.
 
 </details>
 
@@ -316,6 +326,7 @@ road to 1.0.0.
 | USB cable | ✅ | ✅ |
 | PC hotspot | 🧪 | ❌ |
 | AMD and NVIDIA GPUs | ✅ | ✅ |
+| Sharpening | ✅ | ✅ |
 | Motion smoothing | 🧪 | 🧪 |
 | **SteamVR** | | |
 | Dashboard and overlays | ✅ | ✅ |

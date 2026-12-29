@@ -48,8 +48,8 @@ snaps back. That is the floppy-saber feel.
 
 ### What OpenLink does (the Lighthouse / Link model)
 
-1. **Sample at now, never predict on the headset.** A dedicated thread calls `xrLocateSpace` with
-   `time = now` for the HMD and both grips at 500 Hz. It sends pose, `XrSpaceVelocity` (linear and
+1. **Sample controllers at now, never predict them on the headset.** (The head is another matter,
+   see 5.) A dedicated thread calls `xrLocateSpace` with `time = now` for both grips at 500 Hz. It sends pose, `XrSpaceVelocity` (linear and
    angular) and the sample timestamp.
 2. **Put the sample on the PC timeline.** NTP-style ping/pong runs over the same socket. The
    estimator (`protocol::clock`) keeps the median offset of the lowest-RTT quarter of a sliding
@@ -110,8 +110,26 @@ snaps back. That is the floppy-saber feel.
    move a slowly moving controller back and forth.
 4. **Stale data holds still.** If a sample is more than 100 ms old (a Wi-Fi stall), velocities
    are zeroed so SteamVR holds the pose instead of extrapolating it across the room.
-5. **Head error is fixed on the headset.** Each frame carries the pose SteamVR rendered it with.
-   The client reprojects from that pose to the actual display pose (Link and VD do the same).
+5. **The head is predicted on the headset, and its error fixed there.** SteamVR gets the head
+   practically without velocity (`HMD_VELOCITY_SCALE`), so it renders with the pose as sent: the
+   Quest runtime's prediction for the moment the picture will be seen. Each frame carries the pose
+   it was rendered with and the headset reprojects from that to the actual display pose (Link and
+   VD do the same).
+   - **Position goes all the way.** Without depth and motion vectors the Quest's reprojection only
+     turns the picture. A head position that is off is seen as the floor and everything near moving
+     along with the head. Until 0.3.0 position was predicted a quarter as far as orientation, and
+     testers' logs show what that left: 5-13 mm in ordinary play (95th percentile of 5 s), up to 31.
+     Simulated with noisy velocities at 45-60 ms, going all the way leaves a quarter to a third of
+     that when swaying, nodding or dodging, for 0.3-0.4 mm more noise with the head still. Judged on
+     a Quest 3 in Beat Saber, where the floor had moved with the head: fixed. (Not measured there
+     yet.) Orientation stays 8 ms short, which reprojection makes up.
+   - **How far that is** is measured, not tuned (`openlink-client`'s `HeadTiming`): the pose a
+     picture comes back with tells which sample it was rendered from, so that sample's age when the
+     picture is seen. The median of the last pictures is followed over a second. Up to 0.3.0 it was
+     corrected every 5 s from how far turning heads were ahead of their pictures; after a loading
+     game had doubled the latency for a moment, heads were predicted up to 28 ms too far.
+   - The headset logs both every 5 s: "head samples seen after" and "head prediction lead" for
+     turning (meant to be -8 ms) and moving (meant to be 0).
 
 ### Controllers are real `oculus_touch` devices
 
@@ -435,10 +453,19 @@ and source did the same frame in under 9 ms. The differences, also in `encode::Q
   16 ms at level 1 (the level AMD uses), with 0.2 dB lower PSNR. Levels 0-2 are the same
   encoder under LOW_LATENCY, 3 and 4 take 12-14 ms for 0.04 dB. Every encode completes
   before the next is submitted, so the tuning adds no lookahead or delay.
-- Its CBR holds the bitrate, so it runs as plain CBR without `SoftRateControl`, SAO off and the
-  reset submitted on its own, as on RADV. It requires the H.265 rate control layer struct
+- Its CBR holds the bitrate, so up to the driver's limit (below) it runs as plain CBR without
+  `SoftRateControl`, SAO off and the reset submitted on its own, as on RADV. It requires the H.265 rate control layer struct
   chained to every layer, even with no QP limits (optional in the spec): without it CBR fails
   with `VK_ERROR_INITIALIZATION_FAILED` at `vkEndCommandBuffer`. It is chained everywhere.
+- Its rate control takes at most 120 Mbit/s (`maxBitrate`; RTX 4080 SUPER, driver 610.88): a
+  tester's 180-200 Mbit/s setting streamed at 116-120. Only the driver's rate control has that
+  limit, so with a higher setting it is turned off and `SoftRateControl` gives each frame its
+  QP (`Quirks::own_rate_above_max`). It is the bounded kind there: an IDR is kept to about two
+  frames' worth, going by the last one, and the second frame in a row over twice the target is
+  answered with the QP that fits it. If the first frame fails, the next pipeline is back on CBR
+  at the limit. Not yet run on an NVIDIA GPU. On RADV with the limit faked, a detailed moving
+  scene took 190 of 200 Mbit/s, 0.6 dB better than CBR at 120, at the same encode time. Simple
+  scenes take less than asked for, as the QP stops at 10.
 - Its encoder reads up to 512 bytes past the end of the quantization delta map (see foveated
   encoding below), though the driver asks for no more memory than the map takes. Where the map
   ended within 256 bytes of a page boundary with nothing mapped after it, the first frame at that
@@ -678,7 +705,7 @@ burst, or a reader that paused) is dropped in one go.
 
 | Side | Linux | Windows | Quest |
 |---|---|---|---|
-| Devices | PipeWire streams with `media.class` `Audio/Sink` and `Audio/Source` ("OpenLink"), created while a headset is connected | User mode cannot create endpoints, so Steam's signed virtual drivers are used: the GUI creates their root devices (`audio/install.rs`, elevated) from the driver store or, where Steam never staged its drivers there, from the signed copies its service unpacks to `Common Files\Steam\drivers`. WASAPI loopback-captures the default output device (followed when it changes), and the microphone is rendered into "Steam Streaming Microphone" (or a device named in the settings). The SteamVR driver names "Steam Streaming Speakers" and Steam Streaming Microphone's input as the HMD's audio devices (`Prop_Audio_Default*DeviceId_String`), so SteamVR makes them the defaults while it runs. Steam Streaming Microphone's input defaults to +30 dB, which hard-clipped the headset's voice; the server holds it at 0 dB or below. It does not seem to convert between its two ends' formats either: with its output at 32 bit and its input at 16 bit, or the input at one channel, a voice comes out slow and deep, so the server reads both ends' formats, logs them and sets both to 2 channels, 16 bit, 48000 Hz when they differ or have one channel (`audio/policy.rs`: Windows has no documented way, so this is the Sound settings' own IPolicyConfig interface), and warns where that fails | n/a |
+| Devices | PipeWire streams with `media.class` `Audio/Sink` and `Audio/Source` ("OpenLink"), created while a headset is connected | User mode cannot create endpoints, so Steam's signed virtual drivers are used: the GUI creates their root devices (`audio/install.rs`, elevated) from the driver store or, where Steam never staged its drivers there, from the signed copies its service unpacks to `Common Files\Steam\drivers`. They get the instance names Steam gives its own (`ROOT\SteamStreamingSpeakers\0000`); 0.3.0 named them `ROOT\MEDIA\…`, and a tester ended up with Steam's pair beside ours, so the installer also uninstalls extra copies and the Setup page reports them. WASAPI loopback-captures the default output device (followed when it changes), and the microphone is rendered into "Steam Streaming Microphone" (or a device named in the settings). The SteamVR driver names "Steam Streaming Speakers" and Steam Streaming Microphone's input as the HMD's audio devices (`Prop_Audio_Default*DeviceId_String`), so SteamVR makes them the defaults while it runs. Steam Streaming Microphone's input defaults to +30 dB, which hard-clipped the headset's voice; the server holds it at 0 dB or below. It does not seem to convert between its two ends' formats either: with its output at 32 bit and its input at 16 bit, or the input at one channel, a voice comes out slow and deep, so the server reads both ends' formats, logs them and sets both to 2 channels, 16 bit, 48000 Hz when they differ or have one channel (`audio/policy.rs`: Windows has no documented way, so this is the Sound settings' own IPolicyConfig interface), and warns where that fails | n/a |
 | I/O | process callbacks feed `audio::Bridge` | a 2 ms polling loop (with `timeBeginPeriod(1)` while streaming) feeds the same `Bridge`; WASAPI converts to 48 kHz s16 | AAudio low-latency streams; mic with the voice-communication preset (echo cancellation) |
 
 The devices follow the headset: they appear when it connects and the server's settings enable

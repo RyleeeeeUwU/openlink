@@ -223,7 +223,7 @@ impl App {
             }
         });
         outcome(ui, "The driver was not installed", &setup.driver_outcome);
-        outcome(ui, "The audio devices were not installed", &setup.audio_outcome);
+        outcome(ui, "The audio devices were not set up", &setup.audio_outcome);
         outcome(ui, "Windows Firewall was not changed", &setup.firewall_outcome);
         let hint = "The headset app has to come from the same OpenLink release as this one. After updating, \
                     come back here to install the new driver.";
@@ -330,6 +330,11 @@ impl App {
                  administrator rights once.",
                 m.join(" and ")
             ),
+            Audio::Duplicated(d) => format!(
+                "Installed more than once: {}. Only one of each carries the headset's sound. Removing the \
+                 others asks for administrator rights once. Close SteamVR first.",
+                d.join(" and ")
+            ),
             Audio::Failed(e) => format!("Not working: {e}"),
         };
         let ok = c.audio == Audio::Ready;
@@ -337,7 +342,12 @@ impl App {
             if ok {
                 return;
             }
-            let label = if setup.installing_audio { "Installing…" } else { "Install" };
+            let label = match (&c.audio, setup.installing_audio) {
+                (Audio::Duplicated(_), false) => "Remove duplicates",
+                (Audio::Duplicated(_), true) => "Removing…",
+                (_, false) => "Install",
+                (_, true) => "Installing…",
+            };
             if ui.add_enabled_ui(!setup.installing_audio, |ui| primary(ui, label)).inner.clicked() {
                 self.setup.install_audio();
             }

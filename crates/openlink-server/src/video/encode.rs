@@ -8,7 +8,8 @@
 //! On AMD's Windows driver the encoder runs at a constant QP chosen per frame by
 //! [`SoftRateControl`] instead: it accepts CBR and VBR but encodes at its default QP whatever
 //! the bitrate (measured: identical streams at 20 and 200 Mbit/s). That and the other
-//! per-driver differences are in [`Quirks`].
+//! per-driver differences are in [`Quirks`]. NVIDIA's does the same, without CBR, for bitrates
+//! above the most its driver allows in CBR ([`Quirks::own_rate_above_max`]).
 //!
 //! The implementation writes the slice NAL units; VPS/SPS/PPS come from
 //! `vkGetEncodedVideoSessionParametersKHR` and are prepended to every IDR.
@@ -18,6 +19,7 @@ use super::qp_map;
 use super::vk::{check, Context, Result};
 use ash::vk;
 use ash::vk::native::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const NO_REFERENCE_PICTURE: u8 = 0xFF;
@@ -38,6 +40,12 @@ struct Quirks {
     /// but it encodes about three times slower there: 9.9 instead of 3.3 ms for 2176x1152.)
     /// NVIDIA's own CBR holds the bitrate.
     software_rate_control: bool,
+    /// Choose each frame's QP ourselves too when the bitrate setting is above the most the
+    /// driver's rate control takes, with that rate control off ([`Encoder::own_rate`]). NVIDIA's
+    /// driver allows 120 Mbit/s (RTX 4080 SUPER, Windows, 610.88), so a tester who set 200 got 120
+    /// without being told. Up to the driver's limit its CBR is used as ever. Not yet run on an
+    /// NVIDIA GPU: if the first frame fails, CBR at the driver's limit is used instead.
+    own_rate_above_max: bool,
     /// Enable SAO in the SPS. AMD's Windows driver writes SAO syntax into every slice header
     /// whatever the SPS says, so the SPS must say SAO is on or decoders misparse every slice
     /// after the SAO flags (FFmpeg: "alignment_bit_equal_to_one=0"; the Quest shows nothing).
@@ -92,6 +100,7 @@ impl Quirks {
         Self {
             reset_with_first_frame: amd_windows,
             software_rate_control: amd_windows,
+            own_rate_above_max: nvidia,
             sao: amd_windows,
             quality_level: if amd_windows { 1 } else { 0 },
             tuning: if nvidia {
@@ -106,6 +115,16 @@ impl Quirks {
         }
     }
 }
+
+impl Quirks {
+    /// See [`Quirks::own_rate_above_max`].
+    fn wants_own_rate(&self, highest_bps: u64, driver_max: u64) -> bool {
+        self.own_rate_above_max && highest_bps > driver_max && !OWN_RATE_FAILED.load(Ordering::Acquire)
+    }
+}
+
+/// The driver could not encode with its rate control off ([`Encoder::failed`]).
+static OWN_RATE_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// An encode in flight, finished with [`Pending::finish`] or [`Pending::finish_in_parts`] (on any
 /// thread).
@@ -332,7 +351,33 @@ struct SoftRateControl {
     qp: f64,
     min_qp: f64,
     max_qp: f64,
+    /// `Some`: also keeps single frames from growing far beyond the target
+    /// ([`SoftRateControl::bounded`]).
+    bounds: Option<Bounds>,
 }
+
+/// What [`SoftRateControl::bounded`] remembers.
+#[derive(Clone, Copy, Default)]
+struct Bounds {
+    /// The QP the frame now being encoded was given.
+    used: f64,
+    /// QP and size of the last IDR.
+    last_idr: Option<(f64, f64)>,
+    /// The last frame was [`FAR_TOO_LARGE`].
+    was_large: bool,
+}
+
+/// With [`Bounds`]: the most an IDR may take, in frames' worth of the bitrate, going by the last
+/// one. IDRs of a game were 1.7 times a normal frame, so this only acts on the odd ones out.
+const IDR_FRAMES: f64 = 2.0;
+/// With [`Bounds`]: the least QP of an IDR. A dark, still menu brings the QP down to its minimum,
+/// and an IDR at that QP is many times a normal frame.
+const IDR_MIN_QP: f64 = 20.0;
+/// With [`Bounds`]: the second frame in a row this many times the target is answered with the QP
+/// that would have made it fit, instead of 4 QP a frame. Not the first: at a scene cut that is
+/// one whole new picture and the next is small again, and answering it cost 2 dB for a dozen
+/// frames.
+const FAR_TOO_LARGE: f64 = 2.0;
 
 /// QP added for IDRs: at the P frames' QP they were about 1.7 times as large, the likeliest
 /// frames to overflow a buffer on the way to the headset, when one is sent to end a freeze.
@@ -353,10 +398,34 @@ impl SoftRateControl {
             // below this the bits buy nothing visible.
             min_qp: (min_qp as f64).max(10.0),
             max_qp: max_qp as f64,
+            bounds: None,
         }
     }
 
+    /// Also bounds single frames, for a driver whose CBR did so until now (NVIDIA's). AMD's never
+    /// did, and streams well without. `headroom`: what the quantization delta map adds at most, so
+    /// that no block's QP passes the maximum.
+    fn bounded(mut self, headroom: f64) -> Self {
+        self.bounds = Some(Bounds::default());
+        self.max_qp -= headroom;
+        self
+    }
+
+    /// [`Self::qp`], for the frame about to be encoded.
+    fn pick(&mut self, idr: bool) -> i32 {
+        let qp = self.qp(idr);
+        if let Some(b) = &mut self.bounds {
+            b.used = qp as f64;
+        }
+        qp
+    }
+
     fn qp(&self, idr: bool) -> i32 {
+        if let Some(b) = self.bounds.filter(|_| idr) {
+            let fits = b.last_idr.map_or(0.0, |(qp, bytes)| qp + 6.0 * (bytes / (IDR_FRAMES * self.target)).log2());
+            let qp = (self.qp.round() + IDR_QP_OFFSET as f64).max(fits.ceil()).max(IDR_MIN_QP);
+            return qp.min(self.max_qp) as i32;
+        }
         let offset = if idr { IDR_QP_OFFSET } else { 0 };
         (self.qp.round() as i32 + offset).min(self.max_qp as i32)
     }
@@ -379,7 +448,16 @@ impl SoftRateControl {
         let size_term = if idr { 0.0 } else { 0.5 * 6.0 * (bytes / self.target).log2() };
         let excess_term = 3.0 * (self.excess / self.budget).min(2.0);
         // Down slowly (a frame smaller than the target is often just a still moment), up fast.
-        let step = (size_term + excess_term).clamp(-1.0, 4.0);
+        let mut step = (size_term + excess_term).clamp(-1.0, 4.0);
+        if let Some(b) = &mut self.bounds {
+            let large = bytes > FAR_TOO_LARGE * self.target;
+            if idr {
+                b.last_idr = Some((b.used, bytes));
+            } else if large && b.was_large {
+                step = step.max(b.used + 6.0 * (bytes / self.target).log2() - self.qp);
+            }
+            b.was_large = large;
+        }
         self.qp = (self.qp + step).clamp(self.min_qp, self.max_qp);
     }
 }
@@ -396,6 +474,9 @@ pub struct EncoderConfig<'a> {
     pub height: u32,
     pub fps: f32,
     pub bitrate_bps: u64,
+    /// The highest bitrate [`Encoder::set_bitrate`] will be given (the bitrate setting, where
+    /// adaptive bitrate starts lower).
+    pub highest_bps: u64,
     /// QP offset for the block whose center is at the given pixel (coded frame, may lie in the
     /// padding past `width` x `height`): positive is lower quality. Applied with a quantization
     /// delta map where the implementation has one, ignored otherwise. Rate control still holds
@@ -606,8 +687,18 @@ pub struct Encoder {
     rc_layer: vk::VideoEncodeRateControlLayerInfoKHR<'static>,
     /// A bitrate asked for with [`Encoder::set_bitrate`], applied with the next frame.
     next_bitrate: Option<u64>,
-    /// The implementation's highest bitrate, and the frame rate (for [`SoftRateControl`]).
+    /// The highest bitrate in this mode, and the frame rate (for [`SoftRateControl`]).
     max_bitrate: u64,
+    /// The highest bitrate of the implementation's own rate control.
+    driver_max_bitrate: u64,
+    /// The QP is chosen here because the bitrate may go above `driver_max_bitrate`
+    /// ([`Quirks::own_rate_above_max`]).
+    own_rate: bool,
+    /// The implementation can encode with its rate control off.
+    can_own_rate: bool,
+    /// Whether a frame has been submitted, and one has come out.
+    started: bool,
+    proven: bool,
     fps: f32,
     /// The QP limits in effect (none unless [`SoftRateControl`] sets them), chained to
     /// `rc_layer`.
@@ -1004,7 +1095,19 @@ impl Encoder {
         .into_iter()
         .find(|m| modes.contains(*m))
         .unwrap_or(vk::VideoEncodeRateControlModeFlagsKHR::DEFAULT);
-        let bitrate = cfg.bitrate_bps.min(caps.encode.max_bitrate.max(1));
+        let driver_max_bitrate = caps.encode.max_bitrate.max(1);
+        let can_own_rate = modes.contains(vk::VideoEncodeRateControlModeFlagsKHR::DISABLED);
+        let own_rate = can_own_rate && quirks.wants_own_rate(cfg.highest_bps, driver_max_bitrate);
+        let rc_mode = if own_rate { vk::VideoEncodeRateControlModeFlagsKHR::DISABLED } else { rc_mode };
+        let max_bitrate = if own_rate { u64::MAX } else { driver_max_bitrate };
+        if cfg.highest_bps > max_bitrate {
+            log::warn!(
+                "H.265 encoder: {:.0} Mbit/s asked for, but the GPU's driver allows {:.0}",
+                cfg.highest_bps as f64 / 1e6,
+                max_bitrate as f64 / 1e6
+            );
+        }
+        let bitrate = cfg.bitrate_bps.min(max_bitrate);
         let fps_milli = (cfg.fps * 1000.0).round() as u32;
         let rc_layer = vk::VideoEncodeRateControlLayerInfoKHR::default()
             .average_bitrate(bitrate)
@@ -1029,7 +1132,7 @@ impl Encoder {
             cfg.height,
             cfg.fps,
             bitrate as f64 / 1e6,
-            if quirks.software_rate_control {
+            if quirks.software_rate_control || own_rate {
                 format!("{rc_mode:?} with the QP set per frame")
             } else {
                 format!("{rc_mode:?}")
@@ -1061,7 +1164,12 @@ impl Encoder {
             rc_mode,
             rc_layer,
             next_bitrate: None,
-            max_bitrate: caps.encode.max_bitrate.max(1),
+            max_bitrate,
+            driver_max_bitrate,
+            own_rate,
+            can_own_rate,
+            started: false,
+            proven: false,
             fps: cfg.fps,
             rc_layer_h265: qp_limit_layer(None),
             rc_h265,
@@ -1070,7 +1178,13 @@ impl Encoder {
             quality_level,
             soft_rc: quirks
                 .software_rate_control
-                .then(|| SoftRateControl::new(bitrate, cfg.fps, vbv_ms, caps.h265.min_qp, caps.h265.max_qp)),
+                .then(|| SoftRateControl::new(bitrate, cfg.fps, vbv_ms, caps.h265.min_qp, caps.h265.max_qp))
+                .or_else(|| {
+                    own_rate.then(|| {
+                        SoftRateControl::new(bitrate, cfg.fps, vbv_ms, caps.h265.min_qp, caps.h265.max_qp)
+                            .bounded(super::EDGE_QP_OFFSET as f64)
+                    })
+                }),
             layout: Layout { coded_width, coded_height },
             frame_in_gop: 0,
             idr_requested: true,
@@ -1079,6 +1193,8 @@ impl Encoder {
         };
         if !quirks.reset_with_first_frame {
             if let Err(e) = enc.reset(ctx) {
+                enc.started = true;
+                enc.failed();
                 ctx.wait_idle();
                 enc.destroy(ctx);
                 return Err(e);
@@ -1092,6 +1208,23 @@ impl Encoder {
     /// [`Encoder::encode`].
     pub fn pipelined(&self) -> bool {
         self.quirks.pipelined
+    }
+
+    /// Whether this encoder is the right one for bitrates up to `highest_bps`, or another one
+    /// has to be made: whose rate control is used is settled when it is made.
+    pub fn suits(&self, highest_bps: u64) -> bool {
+        (self.can_own_rate && self.quirks.wants_own_rate(highest_bps, self.driver_max_bitrate)) == self.own_rate
+    }
+
+    /// The encoder failed: if it never got a frame out with our own rate control, that is not
+    /// tried again and the next one uses the driver's, at the bitrate that allows.
+    pub fn failed(&self) {
+        if self.own_rate && self.started && !self.proven && !OWN_RATE_FAILED.swap(true, Ordering::AcqRel) {
+            log::warn!(
+                "H.265 encoder: the driver does not encode with its rate control off; staying at its {:.0} Mbit/s",
+                self.driver_max_bitrate as f64 / 1e6
+            );
+        }
     }
 
     /// Whether [`Pending::finish_in_parts`] works here ([`Quirks::written_in_order`]).
@@ -1175,6 +1308,7 @@ impl Encoder {
     /// signals `wait`). The result must be collected with [`Pending::finish`] before the next
     /// submit (they share the bitstream buffer, feedback query and fence).
     pub fn submit(&mut self, ctx: &Context, wait: vk::Semaphore) -> Result<Pending> {
+        self.started = true;
         let d = &ctx.device;
         let vq = &ctx.video_queue;
         let idr = std::mem::take(&mut self.idr_requested) || self.frame_in_gop == 0 || self.frame_in_gop >= MAX_GOP;
@@ -1255,7 +1389,7 @@ impl Encoder {
         slice.MaxNumMergeCand = 5;
         let mut nalu = vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default().std_slice_segment_header(&slice);
         if self.rc_mode == vk::VideoEncodeRateControlModeFlagsKHR::DISABLED {
-            nalu.constant_qp = self.soft_rc.as_ref().map_or(self.constant_qp, |rc| rc.qp(idr));
+            nalu.constant_qp = self.soft_rc.as_mut().map_or(self.constant_qp, |rc| rc.pick(idr));
         }
         let nalus = [nalu];
         let h265_pic = vk::VideoEncodeH265PictureInfoKHR::default()
@@ -1459,6 +1593,7 @@ impl Encoder {
     /// A frame of `bytes` came out of the encoder: for rate control, and for what the next
     /// submit has to clear.
     pub fn finished(&mut self, bytes: usize, idr: bool) {
+        self.proven = true;
         // Some more, in case the encoder writes past the end of the frame.
         self.bitstream_used = (bytes + (64 << 10)).min(BITSTREAM_SIZE as usize);
         if let Some(rc) = &mut self.soft_rc {
@@ -1699,6 +1834,106 @@ mod tests {
             rc.update(4_000_000, false);
         }
         assert_eq!((rc.qp(false), rc.qp(true)), (51, 51));
+    }
+
+    /// Frame sizes, in frames' worth of the bitrate, of a game whose frames take `need(n)` times
+    /// that at QP 28; frame `n` is an IDR where `idr(n)`, and then takes `intra` times as much.
+    fn sizes(mut rc: SoftRateControl, frames: usize, intra: f64, need: impl Fn(usize) -> f64, idr: impl Fn(usize) -> bool) -> Vec<f64> {
+        (0..frames)
+            .map(|n| {
+                let idr = idr(n);
+                let size = need(n) * if idr { intra } else { 1.0 } * 2f64.powf((28.0 - rc.pick(idr) as f64) / 6.0);
+                rc.update((size * rc.target) as usize, idr);
+                size
+            })
+            .collect()
+    }
+
+    fn at_200_mbps() -> SoftRateControl {
+        SoftRateControl::new(200_000_000, 80.0, 19, 0, 51)
+    }
+
+    #[test]
+    fn bounded_control_spends_the_bitrate_and_no_more() {
+        for need in [0.3, 1.0, 5.0] {
+            let s = sizes(at_200_mbps().bounded(8.0), 800, 1.7, |n| need * (1.0 + 0.2 * (n as f64 * 0.7).sin()), |n| n == 0);
+            let mean = s[200..].iter().sum::<f64>() / 600.0;
+            assert!((0.85..1.05).contains(&mean), "{need}: {mean} of the bitrate");
+            assert!(s[200..].iter().all(|x| *x < 1.6), "{need}: {:?}", s[200..].iter().copied().fold(0.0, f64::max));
+        }
+    }
+
+    #[test]
+    fn bounded_control_takes_a_sudden_scene_in_two_frames() {
+        // From a dark menu to a song that takes 40 times as much.
+        let need = |n: usize| if n < 300 { 0.05 } else { 2.0 };
+        let too_large = |rc| sizes(rc, 600, 1.7, need, |n| n == 0)[300..].iter().filter(|s| **s > 2.0).count();
+        assert_eq!(too_large(at_200_mbps().bounded(8.0)), 2);
+        assert!(too_large(at_200_mbps()) > 2);
+        // And is back at the bitrate within half a second.
+        let s = sizes(at_200_mbps().bounded(8.0), 600, 1.7, need, |n| n == 0);
+        let mean = s[340..].iter().sum::<f64>() / 260.0;
+        assert!(mean > 0.85, "{mean}");
+        // One large frame alone, a scene cut, is answered like any other.
+        let mut rc = at_200_mbps().bounded(8.0);
+        let before = rc.pick(false);
+        rc.update((4.85 * rc.target) as usize, false);
+        assert!(rc.pick(false) <= before + 4);
+    }
+
+    #[test]
+    fn bounded_control_keeps_idrs_small() {
+        // Pictures that hardly change take next to nothing, but an IDR takes them whole.
+        let idr = |n: usize| n % 100 == 0;
+        let largest = |rc| {
+            let s = sizes(rc, 1000, 20.0, |_| 0.4, idr);
+            s.iter().enumerate().filter(|(n, _)| *n >= 200 && idr(*n)).map(|(_, s)| *s).fold(0.0, f64::max)
+        };
+        assert!(largest(at_200_mbps().bounded(8.0)) <= 2.1, "{}", largest(at_200_mbps().bounded(8.0)));
+        assert!(largest(at_200_mbps()) > 10.0);
+        // An ordinary one stays 3 QP coarser than the frames around it, and no worse.
+        let mut rc = at_200_mbps().bounded(8.0);
+        rc.qp = 26.0;
+        rc.pick(true);
+        rc.update((1.2 * rc.target) as usize, true);
+        assert_eq!(rc.qp(true), rc.qp(false) + IDR_QP_OFFSET);
+    }
+
+    /// AMD's: the QPs chosen before there was a bounded kind.
+    #[test]
+    fn unbounded_control_is_what_it_was() {
+        let mut rc = SoftRateControl::new(160_000_000, 90.0, 17, 0, 51);
+        let mut noise = 1u32;
+        let (mut qp, mut excess) = (28.0f64, 0.0f64);
+        let (target, budget) = (rc.target, rc.budget);
+        for n in 0..5000 {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (idr, bytes) = (n % 300 == 0, 2_000 + (noise >> 8) as usize % 1_500_000);
+            assert_eq!(rc.pick(idr), (qp.round() as i32 + if idr { 3 } else { 0 }).min(51));
+            rc.update(bytes, idr);
+            excess = (excess + bytes as f64 - target).max(0.0);
+            let size_term = if idr { 0.0 } else { 3.0 * (bytes as f64 / target).log2() };
+            qp = (qp + (size_term + 3.0 * (excess / budget).min(2.0)).clamp(-1.0, 4.0)).clamp(10.0, 51.0);
+        }
+    }
+
+    #[test]
+    fn only_nvidia_above_its_limit_gets_our_own_rate_control() {
+        let quirks = |nvidia| Quirks {
+            reset_with_first_frame: false,
+            software_rate_control: false,
+            own_rate_above_max: nvidia,
+            sao: false,
+            quality_level: 0,
+            tuning: vk::VideoEncodeTuningModeKHR::LOW_LATENCY,
+            min_cb_log2: 4,
+            reference_pattern_flat: false,
+            pipelined: true,
+            written_in_order: false,
+        };
+        assert!(quirks(true).wants_own_rate(200_000_000, 120_000_000));
+        assert!(!quirks(true).wants_own_rate(120_000_000, 120_000_000));
+        assert!(!quirks(false).wants_own_rate(200_000_000, 120_000_000));
     }
 
     #[test]

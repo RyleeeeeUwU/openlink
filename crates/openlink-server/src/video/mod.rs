@@ -271,12 +271,15 @@ struct Target {
     /// The bitrate to start at. Not part of the comparison: adaptive bitrate changes it live
     /// ([`encode::Encoder::set_bitrate`]), without a new pipeline.
     bitrate_bps: u64,
+    /// The bitrate setting, which adaptive bitrate never exceeds. Not part of the comparison
+    /// either: see [`encode::Encoder::suits`].
+    highest_bps: u64,
 }
 
 impl Target {
     /// Whether `other` can be encoded by the pipeline made for `self`.
     fn same_stream(&self, other: &Self) -> bool {
-        Self { bitrate_bps: other.bitrate_bps, ..*self } == *other
+        Self { bitrate_bps: other.bitrate_bps, highest_bps: other.highest_bps, ..*self } == *other
     }
 }
 
@@ -316,6 +319,7 @@ impl Target {
                 .as_deref()
                 .filter(|s| s.headset().is_some())
                 .map_or(settings.bitrate_mbps as u64 * 1_000_000, HeadsetLink::video_bitrate_bps),
+            highest_bps: settings.bitrate_mbps as u64 * 1_000_000,
         }
     }
 
@@ -514,6 +518,7 @@ impl Pipeline {
                 height: target.eye_height,
                 fps: target.fps,
                 bitrate_bps: target.bitrate_bps,
+                highest_bps: target.highest_bps,
                 qp_offset: (target.foveation.is_some() && target.fov.is_some()).then_some(&qp_offset as _),
             },
         )?;
@@ -1063,6 +1068,9 @@ impl<'a> Connection<'a> {
             // would find every texture held from then on. Releasing twice is harmless.
             release(frame.id);
             log::error!("video: frame {}: {e}", frame.id);
+            if let Some(p) = &self.pipeline {
+                p.encoder.failed();
+            }
             if self.ctx.as_ref().is_some_and(Context::is_lost) {
                 log::error!("video: GPU hung or lost; encoding disabled until the driver reconnects");
                 self.abandon();
@@ -1101,7 +1109,7 @@ impl<'a> Connection<'a> {
             self.eye_layout = Some(layout);
         }
         let target = Target::current(self.shared);
-        if self.pipeline.as_ref().is_some_and(|p| !p.requested.same_stream(&target)) {
+        if self.pipeline.as_ref().is_some_and(|p| !p.requested.same_stream(&target) || !p.encoder.suits(target.highest_bps)) {
             ctx.wait_idle();
             self.pipeline.take().unwrap().destroy(ctx);
         }
@@ -1325,6 +1333,7 @@ pub fn selftest(args: &[String]) -> Result<()> {
             height,
             fps: 90.0,
             bitrate_bps: mbps * 1_000_000,
+            highest_bps: mbps * 1_000_000,
             qp_offset: qp_right.is_some().then_some(&qp_offset as _),
         },
     )?;

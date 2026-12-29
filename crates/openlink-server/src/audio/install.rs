@@ -21,6 +21,12 @@
 //! `openlink --install-audio-devices` elevated ([`crate::elevate`]), which ends up in
 //! [`install`].
 //!
+//! There must be one of each. Steam names its devices after the driver
+//! (`ROOT\SteamStreamingSpeakers\0000`), while `devcon` names them after their class
+//! (`ROOT\MEDIA\0001`), as we did up to 0.3.0. A tester ended up with both pairs within a minute of
+//! installing ours, only one of which carried sound. So [`create_device`] uses Steam's names, and
+//! [`install`] removes what is there twice, which also repairs the PCs 0.3.0 left like that.
+//!
 //! The SteamVR driver then names both as the headset's audio devices
 //! (`Prop_Audio_Default*DeviceId_String`), so SteamVR switches Windows to them while it runs and
 //! back afterwards, following its "Audio" settings.
@@ -28,14 +34,16 @@
 use std::path::{Path, PathBuf};
 use windows::core::{HSTRING, PCWSTR, GUID};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_Status, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoW,
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceRegistryPropertyW,
-    SetupDiGetINFClassW, SetupDiSetClassInstallParamsW, SetupDiSetDeviceRegistryPropertyW,
-    UpdateDriverForPlugAndPlayDevicesW, CM_DEVNODE_STATUS_FLAGS, CM_PROB, CM_PROB_DISABLED, CR_SUCCESS,
-    DICD_GENERATE_ID, DICS_ENABLE, DICS_FLAG_GLOBAL, DIF_PROPERTYCHANGE, DIF_REGISTERDEVICE, DIGCF_ALLCLASSES,
-    DIGCF_PRESENT, DN_HAS_PROBLEM, HDEVINFO, INSTALLFLAG_FORCE, SPDRP_HARDWAREID, SP_CLASSINSTALL_HEADER,
+    CM_Get_DevNode_Status, DiUninstallDevice, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList,
+    SetupDiCreateDeviceInfoW, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceRegistryPropertyW, SetupDiGetINFClassW,
+    SetupDiSetClassInstallParamsW, SetupDiSetDeviceRegistryPropertyW, UpdateDriverForPlugAndPlayDevicesW,
+    CM_DEVNODE_STATUS_FLAGS, CM_PROB, CM_PROB_DISABLED, CR_SUCCESS, DICD_GENERATE_ID, DICS_ENABLE,
+    DICS_FLAG_GLOBAL, DIF_PROPERTYCHANGE, DIF_REGISTERDEVICE, DIGCF_ALLCLASSES, DIGCF_PRESENT,
+    DN_HAS_PROBLEM, HDEVINFO, INSTALLFLAG_FORCE, SPDRP_HARDWAREID, SP_CLASSINSTALL_HEADER,
     SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
 };
+use windows::Win32::Foundation::HWND;
 
 /// The command-line flag the elevated helper runs with, followed by the file it reports to.
 pub const INSTALL_FLAG: &str = "--install-audio-devices";
@@ -62,8 +70,8 @@ pub const MICROPHONE: Driver = Driver {
 };
 pub const DRIVERS: [&Driver; 2] = [&SPEAKERS, &MICROPHONE];
 
-/// Makes sure both devices exist, are enabled and use Steam's driver. Needs administrator
-/// rights.
+/// Makes sure both devices exist exactly once, are enabled and use Steam's driver. Needs
+/// administrator rights.
 pub fn install() -> Result<String, String> {
     let mut done = Vec::new();
     for d in DRIVERS {
@@ -73,21 +81,36 @@ pub fn install() -> Result<String, String> {
 }
 
 fn install_one(d: &Driver) -> Result<String, String> {
-    let inf = find_inf(d)?;
-    let devices = present_devices(d.hardware_id).map_err(|e| format!("cannot list devices: {e}"))?;
-    if let Some(problem) = devices.iter().map(|&(_, p)| p).min_by_key(|p| p.is_some()) {
-        match problem {
-            None => return Ok(format!("{} already installed", d.name)),
-            Some(CM_PROB_DISABLED) => {
-                enable(d.hardware_id).map_err(|e| format!("cannot enable the device: {e}"))?;
-                return Ok(format!("{} enabled", d.name));
-            }
-            // Some other problem (a missing or broken driver): reinstall it below.
-            Some(_) => {}
+    let (kept, mut removed) = remove_duplicates(d)?;
+    let done = match kept {
+        Some(Device { problem: None, .. }) => "already installed",
+        Some(Device { problem: Some(CM_PROB_DISABLED), .. }) => {
+            enable(d.hardware_id).map_err(|e| format!("cannot enable the device: {e}"))?;
+            "enabled"
         }
-    } else {
-        create_device(d, &inf).map_err(|e| format!("cannot create the device: {e}"))?;
-    }
+        // None yet, or one with some other problem (a missing or broken driver).
+        other => {
+            let inf = find_inf(d)?;
+            if other.is_none() {
+                create_device(d, &inf).map_err(|e| format!("cannot create the device: {e}"))?;
+            }
+            let reboot = install_driver(d, &inf)?;
+            // Installing takes seconds, in which Steam may have added its own.
+            removed.extend(remove_duplicates(d)?.1);
+            if reboot {
+                "installed (restart Windows to finish)"
+            } else {
+                "installed"
+            }
+        }
+    };
+    let removed: String = removed.iter().map(|r| format!(", {r}")).collect();
+    Ok(format!("{} {done}{removed}", d.name))
+}
+
+/// Binds the driver package to every device with its hardware ID. Returns whether Windows has to be
+/// restarted.
+fn install_driver(d: &Driver, inf: &Path) -> Result<bool, String> {
     let mut reboot = windows::core::BOOL(0);
     // SAFETY: valid strings; the out parameter is a local.
     unsafe {
@@ -100,7 +123,35 @@ fn install_one(d: &Driver) -> Result<String, String> {
         )
     }
     .map_err(|e| format!("cannot install the driver from {}: {e}", inf.display()))?;
-    Ok(format!("{} installed{}", d.name, if reboot.as_bool() { " (restart Windows to finish)" } else { "" }))
+    Ok(reboot.as_bool())
+}
+
+/// The devices a PC has more than one of, by name. Needs no administrator rights.
+pub fn duplicated() -> Result<Vec<&'static str>, String> {
+    let mut out = Vec::new();
+    for d in DRIVERS {
+        if present_devices(d.hardware_id).map_err(|e| format!("cannot list devices: {e}"))?.len() > 1 {
+            out.push(d.name);
+        }
+    }
+    Ok(out)
+}
+
+/// Leaves one device of the driver's, if there is any, and uninstalls the others (not the driver).
+/// Returns the one it left and what it did to each of the others.
+fn remove_duplicates(d: &Driver) -> Result<(Option<Device>, Vec<String>), String> {
+    let mut devices = present_devices(d.hardware_id).map_err(|e| format!("cannot list devices: {e}"))?;
+    let ids: Vec<_> = devices.iter().map(|x| (x.instance.as_str(), x.problem.is_none())).collect();
+    let Some(keep) = super::device_to_keep(d.hardware_id, &ids) else { return Ok((None, Vec::new())) };
+    let kept = devices.swap_remove(keep);
+    let mut removed = Vec::new();
+    for extra in devices {
+        let reboot = uninstall(d.hardware_id, &extra.instance)
+            .map_err(|e| format!("cannot remove the duplicate {}: {e}", extra.instance))?;
+        let restart = if reboot { " (restart Windows to finish)" } else { "" };
+        removed.push(format!("duplicate {} removed{restart}", extra.instance));
+    }
+    Ok((Some(kept), removed))
 }
 
 /// The driver package's INF: from the Windows driver store if it is there, or else from the Steam
@@ -187,18 +238,51 @@ fn for_each_device(
     Ok(())
 }
 
-/// Present devices with `hardware_id`, with their problem code if they have one.
-fn present_devices(hardware_id: &str) -> windows::core::Result<Vec<(u32, Option<CM_PROB>)>> {
+/// A device's instance ID (`ROOT\MEDIA\0001`).
+fn instance_id(set: &DevInfo, info: &SP_DEVINFO_DATA) -> windows::core::Result<String> {
+    // MAX_DEVICE_ID_LEN is 200.
+    let mut buf = [0u16; 256];
+    // SAFETY: the buffer's length is passed along with it.
+    unsafe { SetupDiGetDeviceInstanceIdW(set.0, info, Some(&mut buf), None)? };
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(String::from_utf16_lossy(&buf[..len]))
+}
+
+struct Device {
+    instance: String,
+    /// Its problem code, if it has one.
+    problem: Option<CM_PROB>,
+}
+
+/// Present devices (disabled ones included) with `hardware_id`.
+fn present_devices(hardware_id: &str) -> windows::core::Result<Vec<Device>> {
     let mut out = Vec::new();
-    for_each_device(hardware_id, |_, info| {
+    for_each_device(hardware_id, |set, info| {
         let mut status = CM_DEVNODE_STATUS_FLAGS(0);
         let mut problem = CM_PROB(0);
         // SAFETY: out parameters are locals.
         let ok = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, info.DevInst, 0) } == CR_SUCCESS;
-        out.push((info.DevInst, (ok && status.0 & DN_HAS_PROBLEM.0 != 0).then_some(problem)));
+        out.push(Device {
+            instance: instance_id(set, info)?,
+            problem: (ok && status.0 & DN_HAS_PROBLEM.0 != 0).then_some(problem),
+        });
         Ok(())
     })?;
     Ok(out)
+}
+
+/// Uninstalls one device, as Device Manager's "Uninstall device" does; its driver stays. Returns
+/// whether Windows has to be restarted.
+fn uninstall(hardware_id: &str, instance: &str) -> windows::core::Result<bool> {
+    let mut reboot = windows::core::BOOL(0);
+    for_each_device(hardware_id, |set, info| {
+        if instance_id(set, info)? != instance {
+            return Ok(());
+        }
+        // SAFETY: a device of a live set; the out parameter is a local.
+        unsafe { DiUninstallDevice(HWND::default(), set.0, info, 0, Some(&mut reboot)) }
+    })?;
+    Ok(reboot.as_bool())
 }
 
 /// Enables every disabled device with `hardware_id`, as Device Manager's "Enable device" does.
@@ -226,7 +310,8 @@ fn enable(hardware_id: &str) -> windows::core::Result<()> {
     })
 }
 
-/// Creates a root-enumerated device with the driver's hardware ID (no driver yet).
+/// Creates a root-enumerated device with the driver's hardware ID (no driver yet), named as Steam
+/// names its own: the hardware ID with a number after it.
 fn create_device(d: &Driver, inf: &Path) -> windows::core::Result<()> {
     // SAFETY: SetupAPI calls on a set we own, with buffers whose lengths are passed along.
     unsafe {
@@ -237,7 +322,7 @@ fn create_device(d: &Driver, inf: &Path) -> windows::core::Result<()> {
         let mut info = SP_DEVINFO_DATA { cbSize: size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
         SetupDiCreateDeviceInfoW(
             set.0,
-            PCWSTR(class_name.as_ptr()),
+            &HSTRING::from(d.hardware_id.trim_start_matches(r"ROOT\")),
             &class,
             &HSTRING::from(d.name),
             None,

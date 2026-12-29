@@ -93,6 +93,20 @@ pub fn microphone_format_problem(device: &str, output: DeviceFormat, input: Devi
     ))
 }
 
+/// Windows: which of several copies of one of Steam's audio devices to keep, given each one's
+/// instance ID and whether it works. A working one first; then the one named as Steam names its own
+/// (`<hardware ID>\0000`), which Steam could otherwise add again.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn device_to_keep(hardware_id: &str, devices: &[(&str, bool)]) -> Option<usize> {
+    let steams = |instance: &str| {
+        instance.rsplit_once('\\').is_some_and(|(name, _)| name.eq_ignore_ascii_case(hardware_id))
+    };
+    (0..devices.len()).min_by_key(|&i| {
+        let (instance, works) = devices[i];
+        (!works, !steams(instance), instance)
+    })
+}
+
 /// Which devices should exist right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Wanted {
@@ -227,6 +241,19 @@ fn run(bridge: &Arc<Bridge>, stop: &Arc<AtomicBool>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_a_working_copy_and_rather_steams() {
+        let keep = |devices: &[(&str, bool)]| device_to_keep(r"ROOT\SteamStreamingSpeakers", devices);
+        let (ours, steams) = (r"ROOT\MEDIA\0001", r"ROOT\STEAMSTREAMINGSPEAKERS\0000");
+        assert_eq!(keep(&[]), None);
+        assert_eq!(keep(&[(ours, true)]), Some(0));
+        assert_eq!(keep(&[(ours, true), (steams, true)]), Some(1), "a tester's");
+        assert_eq!(keep(&[(steams, true), (ours, true)]), Some(0));
+        assert_eq!(keep(&[(ours, true), (steams, false)]), Some(0), "Steam's is disabled or broken");
+        assert_eq!(keep(&[(ours, false), (steams, false)]), Some(1));
+        assert_eq!(keep(&[(r"ROOT\MEDIA\0002", true), (ours, true)]), Some(1), "the first of two of ours");
+    }
 
     #[test]
     fn reports_formats_that_distort_the_voice() {
